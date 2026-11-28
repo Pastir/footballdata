@@ -73,6 +73,21 @@ func EvaluateRoundClosing(status *RoundClosingStatus, now time.Time) {
 			return
 		}
 
+		// Утреннее окно публикации (05:00 UTC следующего утра после последнего матча тура),
+		// чтобы не публиковать итоги в полночь и дождаться ночного обновления xG и статистики.
+		if status.LastMatchKickoff != nil {
+			ko := status.LastMatchKickoff.UTC()
+			morningWindow := time.Date(ko.Year(), ko.Month(), ko.Day(), 5, 0, 0, 0, time.UTC)
+			if ko.Hour() >= 3 {
+				morningWindow = morningWindow.AddDate(0, 0, 1)
+			}
+			if now.Before(morningWindow) {
+				status.IsReadyForClosing = false
+				status.Reason = fmt.Sprintf("waiting morning publication window (05:00 UTC) until %s", morningWindow.Format("2006-01-02 15:04 UTC"))
+				return
+			}
+		}
+
 		status.IsReadyForClosing = true
 		if status.HasPostponements {
 			status.Reason = fmt.Sprintf("all available matches completed (%d finished, %d postponed)", status.FinishedMatches, status.PostponedMatches)

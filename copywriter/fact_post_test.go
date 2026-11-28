@@ -67,8 +67,8 @@ func TestGenerateFactHTMLPost(t *testing.T) {
 		t.Errorf("expected team and streak length in title, got: %s", post)
 	}
 
-	if !strings.Contains(post, "НОВЫЙ КЛУБНЫЙ РЕКОРД") {
-		t.Errorf("expected club record banner, got: %s", post)
+	if !strings.Contains(post, "ЛУЧШАЯ СЕРИЯ КЛУБА В СЕЗОНЕ") {
+		t.Errorf("expected club season best banner, got: %s", post)
 	}
 
 	if !strings.Contains(post, "Пеп Гвардиола") {

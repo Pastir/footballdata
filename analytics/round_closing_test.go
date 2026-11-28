@@ -9,7 +9,7 @@ func TestEvaluateRoundClosing_CleanFinish(t *testing.T) {
 	kickoff := time.Date(2026, 10, 19, 19, 0, 0, 0, time.UTC)
 	endingAt := time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)
 
-	// Ситуация 1: 10 из 10 матчей сыграно, прошло 2 часа 30 минут с момента стартового свистка
+	// Ситуация 1а: 10 из 10 матчей сыграно, прошло 2ч 30мин (21:30 UTC), но до 05:00 UTC утра ещё ждём
 	status := &RoundClosingStatus{
 		LeagueID:         8,
 		RoundID:          407868,
@@ -22,11 +22,18 @@ func TestEvaluateRoundClosing_CleanFinish(t *testing.T) {
 		LastMatchKickoff: &kickoff,
 	}
 
-	nowAfterBuffer := kickoff.Add(2*time.Hour + 30*time.Minute)
-	EvaluateRoundClosing(status, nowAfterBuffer)
+	nowMidnight := kickoff.Add(2*time.Hour + 30*time.Minute)
+	EvaluateRoundClosing(status, nowMidnight)
+	if status.IsReadyForClosing {
+		t.Errorf("expected round NOT to close at midnight before 05:00 UTC, got true")
+	}
+
+	// Ситуация 1б: Наступило 05:00 UTC следующего утра — тур готов к публикации
+	nowMorning := time.Date(2026, 10, 20, 5, 0, 0, 0, time.UTC)
+	EvaluateRoundClosing(status, nowMorning)
 
 	if !status.IsReadyForClosing {
-		t.Errorf("expected round to be ready for closing, got false: reason=%s", status.Reason)
+		t.Errorf("expected round to be ready for closing at 05:00 UTC, got false: reason=%s", status.Reason)
 	}
 	if status.HasPostponements {
 		t.Errorf("expected no postponements, got true")
@@ -88,12 +95,12 @@ func TestEvaluateRoundClosing_FallbackPostponedMatches(t *testing.T) {
 		LastMatchKickoff: &kickoff,
 	}
 
-	// Понедельник 22:00 UTC (все сыгранные матчи завершились, перенесённый учтён)
-	nowMondayNight := time.Date(2026, 10, 19, 22, 0, 0, 0, time.UTC)
-	EvaluateRoundClosing(statusBeforeDeadline, nowMondayNight)
+	// Понедельник 05:30 UTC (после завершения субботних/воскресных матчей и наступления утреннего окна 05:00 UTC)
+	nowMondayMorning := time.Date(2026, 10, 19, 5, 30, 0, 0, time.UTC)
+	EvaluateRoundClosing(statusBeforeDeadline, nowMondayMorning)
 
 	if !statusBeforeDeadline.IsReadyForClosing {
-		t.Errorf("expected round to be ready when all available matches finished and remaining are postponed")
+		t.Errorf("expected round to be ready when all available matches finished and 05:00 UTC reached")
 	}
 	if !statusBeforeDeadline.HasPostponements {
 		t.Errorf("expected HasPostponements = true")
@@ -112,7 +119,8 @@ func TestEvaluateRoundClosing_FallbackPostponedMatches(t *testing.T) {
 		LastMatchKickoff: &kickoff,
 	}
 
-	// Понедельник вечер: тур не закрывается, ждёт дедлайна
+	// Понедельник вечер: тур не закрывается, ждёт дедлайна вторника
+	nowMondayNight := time.Date(2026, 10, 19, 22, 0, 0, 0, time.UTC)
 	EvaluateRoundClosing(statusWithNS, nowMondayNight)
 	if statusWithNS.IsReadyForClosing {
 		t.Errorf("expected round NOT to be ready on Monday night if upcoming matches exist")

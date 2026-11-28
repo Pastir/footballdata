@@ -1525,9 +1525,9 @@ func dispatchRecalculateStreaks(ctx context.Context, taskData config.TaskData, l
 		}
 		recordMarker := ""
 		if s.IsRecordLeague {
-			recordMarker = " [🏆 РЕКОРД ЛИГИ]"
+			recordMarker = " [🔥 ЛУЧШАЯ СЕРИЯ ЛИГИ]"
 		} else if s.IsRecordClub {
-			recordMarker = " [⭐ РЕКОРД КЛУБА]"
+			recordMarker = " [⭐ ЛУЧШАЯ СЕРИЯ КЛУБА]"
 		}
 		fmt.Printf("  • %s (%s): %d матчей — %s%s\n", s.EntityName, s.ScopeName, s.Length, s.StreakTypeName, recordMarker)
 	}

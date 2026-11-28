@@ -106,13 +106,13 @@ func BuildFactCardViewModel(rec analytics.StreakRecord) FactCardViewModel {
 		vm.HeroSubLabel = rec.StreakTypeName
 	}
 
-	// Рекордные бейджи
+	// Бейджи топ-серий сезона (без ложных заявлений об исторических рекордах лиги)
 	if rec.IsRecordLeague {
 		vm.IsRecord = true
-		vm.RecordBadge = "🏆 РЕКОРД ЛИГИ"
+		vm.RecordBadge = "🔥 ЛУЧШАЯ СЕРИЯ ЛИГИ"
 	} else if rec.IsRecordClub {
 		vm.IsRecord = true
-		vm.RecordBadge = "⭐ РЕКОРД КЛУБА"
+		vm.RecordBadge = "⭐ ЛУЧШАЯ СЕРИЯ КЛУБА"
 	} else if rec.Length >= 5 {
 		vm.RecordBadge = "🔥 ТОП СЕРИЯ СЕЗОНА"
 	}

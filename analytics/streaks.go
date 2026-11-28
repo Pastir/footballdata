@@ -624,11 +624,29 @@ func LoadStreakScopesMetadata(ctx context.Context, pool *pgxpool.Pool, locale st
 	return res, nil
 }
 
+func minNotableLength(streakType string) int {
+	switch streakType {
+	case StreakTypeTeamWin, StreakTypeCoachWin:
+		return 6
+	case StreakTypeTeamUnbeaten, StreakTypeCoachUnbeaten:
+		return 10
+	case StreakTypeTeamCleanSheet:
+		return 5
+	case StreakTypeTeamScoring:
+		return 10
+	case StreakTypeTeamNoWin:
+		return 8
+	default:
+		return 6
+	}
+}
+
 func evaluateRecordsAndScores(ctx context.Context, pool *pgxpool.Pool, records []StreakRecord) {
 	for i := range records {
 		rec := &records[i]
+		minNotable := minNotableLength(rec.StreakType)
 
-		// 1. Поиск предыдущего клубного рекорда
+		// 1. Поиск максимума клуба в загруженных сезонах (отмечаем только при достижении значимого порога)
 		var prevClubMax int
 		_ = pool.QueryRow(ctx, `
 			SELECT COALESCE(MAX(length), 0)
@@ -637,11 +655,11 @@ func evaluateRecordsAndScores(ctx context.Context, pool *pgxpool.Pool, records [
 		`, rec.EntityID, rec.StreakType, rec.Scope, rec.ID).Scan(&prevClubMax)
 
 		rec.PrevClubRecord = prevClubMax
-		if rec.Length > prevClubMax && prevClubMax > 0 {
+		if rec.Length >= minNotable && rec.Length > prevClubMax && prevClubMax > 0 {
 			rec.IsRecordClub = true
 		}
 
-		// 2. Поиск предыдущего рекорда лиги
+		// 2. Поиск максимума лиги в загруженных сезонах (отмечаем только при достижении значимого порога)
 		var prevLeagueMax int
 		_ = pool.QueryRow(ctx, `
 			SELECT COALESCE(MAX(length), 0)
@@ -650,7 +668,7 @@ func evaluateRecordsAndScores(ctx context.Context, pool *pgxpool.Pool, records [
 		`, rec.LeagueID, rec.StreakType, rec.Scope, rec.ID).Scan(&prevLeagueMax)
 
 		rec.PrevLeagueRecord = prevLeagueMax
-		if rec.Length > prevLeagueMax && prevLeagueMax > 0 {
+		if rec.Length >= minNotable && rec.Length > prevLeagueMax && prevLeagueMax > 0 {
 			rec.IsRecordLeague = true
 		}
 

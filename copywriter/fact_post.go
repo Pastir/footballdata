@@ -61,20 +61,20 @@ func GenerateFactHTMLPost(rec analytics.StreakRecord, cfg FactPostConfig) string
 		b.WriteString(fmt.Sprintf("<i>%s</i>\n\n", scopeName))
 	}
 
-	// 2. Рекордные отметки
+	// 2. Отметки лучшей серии сезона
 	if rec.IsRecordLeague {
-		b.WriteString("👑 <b>АБСОЛЮТНЫЙ РЕКОРД ЛИГИ!</b>\n")
+		b.WriteString("🔥 <b>ЛУЧШАЯ СЕРИЯ СЕЗОНА В ЛИГЕ!</b>\n")
 		if rec.PrevLeagueRecord > 0 {
-			b.WriteString(fmt.Sprintf("Предыдущий рекорд (%d) успешно превзойдён!\n\n", rec.PrevLeagueRecord))
+			b.WriteString(fmt.Sprintf("Предыдущий максимум сезона (%d) превзойдён!\n\n", rec.PrevLeagueRecord))
 		} else {
-			b.WriteString("Историческое достижение в турнире!\n\n")
+			b.WriteString("Лучший показатель текущего розыгрыша турнира!\n\n")
 		}
 	} else if rec.IsRecordClub {
-		b.WriteString("⭐ <b>НОВЫЙ КЛУБНЫЙ РЕКОРД!</b>\n")
+		b.WriteString("⭐ <b>ЛУЧШАЯ СЕРИЯ КЛУБА В СЕЗОНЕ!</b>\n")
 		if rec.PrevClubRecord > 0 {
-			b.WriteString(fmt.Sprintf("Предыдущий рекорд клуба (%d) остался позади.\n\n", rec.PrevClubRecord))
+			b.WriteString(fmt.Sprintf("Предыдущий максимум команды (%d) остался позади.\n\n", rec.PrevClubRecord))
 		} else {
-			b.WriteString("Лучший показатель в истории команды!\n\n")
+			b.WriteString("Лучший отрезок команды в текущем сезоне!\n\n")
 		}
 	}
 

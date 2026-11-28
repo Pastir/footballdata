@@ -57,6 +57,113 @@ func TestDetectLateDrama_Comeback(t *testing.T) {
 	}
 }
 
+func TestDetectLateDrama_TwoStoppageTimeGoals(t *testing.T) {
+	// Сценарий: 1:1 до добавленного времени, затем на 90+2' и 90+5' забиты два мяча
+	hScore := 3
+	aScore := 1
+	extra2 := 2
+	extra5 := 5
+	st := "FT"
+
+	m := RoundResultMatch{
+		FixtureID:    19722999,
+		TeamHomeID:   1,
+		TeamHomeName: "Астон Вилла",
+		TeamAwayID:   2,
+		TeamAwayName: "Борнмут",
+		StateShort:   &st,
+		Scores: MatchScores{
+			HomeCurrent: &hScore,
+			AwayCurrent: &aScore,
+		},
+		Events: []MatchEvent{
+			{Minute: 30, TeamID: 1, Type: "goal", Result: "1-0", Player: "Watkins"},
+			{Minute: 60, TeamID: 2, Type: "goal", Result: "1-1", Player: "Solanke"},
+			{Minute: 90, ExtraMinute: &extra2, TeamID: 1, Type: "goal", Result: "2-1", Player: "Rogers"},
+			{Minute: 90, ExtraMinute: &extra5, TeamID: 1, Type: "goal", Result: "3-1", Player: "Duran"},
+		},
+	}
+
+	info := LeagueSeasonInfo{LeagueID: 8, LeagueName: "Премьер-лига"}
+	anomaly, ok := detectLateDrama(m, info)
+	if !ok {
+		t.Fatalf("expected late drama for 90+2' and 90+5' goals")
+	}
+	if !strings.Contains(anomaly.FooterQuote, "90+2' и 90+5'") {
+		t.Errorf("expected both 90+2' and 90+5' in quote, got: %s", anomaly.FooterQuote)
+	}
+}
+
+func TestDetectGoalkeeperWall_LosingKeeperIgnored(t *testing.T) {
+	// Наполи 1:0 Торино — у вратаря Торино 9 сейвов, но команда проиграла -> НЕ должен выделяться!
+	hScore := 1
+	aScore := 0
+	st := "FT"
+	hSaves := 2.0
+	aSaves := 9.0
+
+	m := RoundResultMatch{
+		FixtureID:    19723001,
+		TeamHomeID:   10,
+		TeamHomeName: "Наполи",
+		TeamAwayID:   20,
+		TeamAwayName: "Торино",
+		StateShort:   &st,
+		Scores: MatchScores{
+			HomeCurrent: &hScore,
+			AwayCurrent: &aScore,
+		},
+		Stats: map[string]MatchStatMetric{
+			"saves": {Code: "saves", Home: &hSaves, Away: &aSaves},
+		},
+	}
+
+	info := LeagueSeasonInfo{LeagueID: 384, LeagueName: "Серия А"}
+	if _, ok := detectGoalkeeperWall(m, info); ok {
+		t.Errorf("expected losing goalkeeper with 9 saves NOT to be selected as GoalkeeperWall")
+	}
+
+	// А если Торино удержал ничью 0:0 с 9 сейвами — должен выделяться!
+	hScoreDraw := 0
+	m.Scores.HomeCurrent = &hScoreDraw
+	if anomaly, ok := detectGoalkeeperWall(m, info); !ok {
+		t.Errorf("expected drawing goalkeeper with 9 saves to be selected")
+	} else if !strings.Contains(anomaly.FooterQuote, "спасли ничью") {
+		t.Errorf("expected 'спасли ничью' in quote, got: %s", anomaly.FooterQuote)
+	}
+}
+
+func TestDetectBlowoutAndGoalFest(t *testing.T) {
+	st := "FT"
+	info := LeagueSeasonInfo{LeagueID: 8, LeagueName: "Премьер-лига"}
+
+	// 1. Разгром 7:1 (разница 6 мячей)
+	h7, a1 := 7, 1
+	mBlowout := RoundResultMatch{
+		FixtureID:    19723002,
+		TeamHomeName: "Бавария",
+		TeamAwayName: "Бохум",
+		StateShort:   &st,
+		Scores:       MatchScores{HomeCurrent: &h7, AwayCurrent: &a1},
+	}
+	if a, ok := detectBlowout(mBlowout, info); !ok || a.Type != AnomalyTypeBlowout {
+		t.Errorf("expected blowout 7:1 to be detected")
+	}
+
+	// 2. Открытый футбол 4:4 (8 голов на двоих)
+	h4, a4 := 4, 4
+	mFest := RoundResultMatch{
+		FixtureID:    19723003,
+		TeamHomeName: "Челси",
+		TeamAwayName: "Манчестер Сити",
+		StateShort:   &st,
+		Scores:       MatchScores{HomeCurrent: &h4, AwayCurrent: &a4},
+	}
+	if a, ok := detectGoalFest(mFest, info); !ok || a.Type != AnomalyTypeGoalFest {
+		t.Errorf("expected goal fest 4:4 to be detected")
+	}
+}
+
 func TestDetectLateDrama_ConsolationGoalIgnored(t *testing.T) {
 	// Chelsea 4:3 Brighton
 	// Chelsea led 4:2, Brighton scored at 90+6' (4:3) - should NOT trigger late drama
