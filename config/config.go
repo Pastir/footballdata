@@ -56,6 +56,7 @@ type (
 		Port          string
 		PollInterval  time.Duration
 		StaticDir     string
+		Version       bool
 	}
 
 	env struct {
@@ -348,6 +349,8 @@ func (c *Conf) ParseCommandLine() {
 	flag.StringVar(&c.Args.Port, "port", "8080", "HTTP server port (default 8080)")
 	flag.DurationVar(&c.Args.PollInterval, "pollInterval", 60*time.Second, "In-play polling interval, e.g. 30s, 1m (default 1m)")
 	flag.StringVar(&c.Args.StaticDir, "static", "./web/viewer", "Path to static web files directory (default ./web/viewer)")
+	flag.BoolVar(&c.Args.Version, "version", false, "Print binary version, git commit and build time")
+	flag.BoolVar(&c.Args.Version, "v", false, "Print binary version (alias for -version)")
 
 	os.Args = normalizeBoolArgs(os.Args, "seasonIsCurrent", "publish", "asDocument", "force")
 	flag.Parse()

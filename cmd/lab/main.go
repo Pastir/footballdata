@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,7 +27,64 @@ import (
 	"go.uber.org/zap"
 )
 
+var (
+	Version   = "1.0.0"
+	GitCommit = ""
+	BuildTime = ""
+)
+
+func printVersion() {
+	commit := GitCommit
+	vcsTime := BuildTime
+	dirty := ""
+	goVer := ""
+
+	if info, ok := debug.ReadBuildInfo(); ok {
+		goVer = info.GoVersion
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if commit == "" {
+					commit = s.Value
+				}
+			case "vcs.time":
+				if vcsTime == "" {
+					vcsTime = s.Value
+				}
+			case "vcs.modified":
+				if s.Value == "true" {
+					dirty = " (dirty)"
+				}
+			}
+		}
+	}
+	if commit == "" {
+		commit = "unknown"
+	}
+	shortCommit := commit
+	if len(shortCommit) > 7 {
+		shortCommit = shortCommit[:7]
+	}
+	if vcsTime == "" {
+		vcsTime = "unknown"
+	}
+
+	fmt.Printf("Football Data Lab (lab) v%s\n", Version)
+	fmt.Printf("  Commit:     %s (%s)%s\n", shortCommit, commit, dirty)
+	fmt.Printf("  CommitTime: %s\n", vcsTime)
+	if goVer != "" {
+		fmt.Printf("  GoVersion:  %s\n", goVer)
+	}
+}
+
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-version" || arg == "--version" || arg == "-v" || arg == "version" {
+			printVersion()
+			return
+		}
+	}
+
 	var mServer = ManageServer.ServiceWatcher{}
 	mServer.AddService(&config.Config)
 	mServer.AddService(&logs.Logs)
@@ -142,6 +200,7 @@ func main() {
   -port string        Порт HTTP сервера для task=ApiServer (по умолчанию 8080)
   -pollInterval dur   Интервал in-play опроса матчей (по умолчанию 1m, e.g. 30s, 1m)
   -static string      Путь к статическим файлам Mini App (по умолчанию ./web/viewer)
+  -version, -v        Вывод версии бинарника, git-коммита и даты сборки
 `)
 		os.Exit(1)
 	}
