@@ -23,6 +23,9 @@ func CastInterfaceString(i interface{}) (s string) {
 			case reflect.Int:
 				return strconv.Itoa(int(reflect.ValueOf(i).Elem().Int()))
 
+			case reflect.Int64:
+				return strconv.FormatInt(reflect.ValueOf(i).Elem().Int(), 10)
+
 			case reflect.Float64:
 				var floatType = reflect.TypeOf(float64(0))
 				v := reflect.ValueOf(i)
@@ -58,6 +61,9 @@ func CastInterfaceString(i interface{}) (s string) {
 
 	case int:
 		return strconv.Itoa(i.(int))
+
+	case int64:
+		return strconv.FormatInt(i.(int64), 10)
 
 	case uint64:
 		return strconv.FormatUint(i.(uint64), 10)

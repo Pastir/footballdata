@@ -23,8 +23,89 @@ type Summarizer struct {
 func NewSummarizer(llmCfg *config.LLMConf) *Summarizer {
 	return &Summarizer{
 		llmCfg:     llmCfg,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{Timeout: 22 * time.Second},
 	}
+}
+
+type llmCandidate struct {
+	Name    string
+	Model   string
+	BaseURL string
+	APIKey  string
+}
+
+func buildLLMCandidates(llmCfg *config.LLMConf) []llmCandidate {
+	if llmCfg == nil || len(llmCfg.Providers) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var list []llmCandidate
+
+	addCandidate := func(name string, p config.LLMProviderConf) {
+		if p.APIKey == "" || p.BaseURL == "" || p.Model == "" {
+			return
+		}
+		key := strings.TrimRight(p.BaseURL, "/") + "|" + p.Model
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		list = append(list, llmCandidate{
+			Name:    name,
+			Model:   p.Model,
+			BaseURL: strings.TrimRight(p.BaseURL, "/"),
+			APIKey:  p.APIKey,
+		})
+	}
+
+	order := make([]string, 0, len(llmCfg.FallbackOrder)+2)
+	if llmCfg.ActiveProvider != "" {
+		order = append(order, llmCfg.ActiveProvider)
+	} else {
+		order = append(order, "gemini")
+	}
+	order = append(order, llmCfg.FallbackOrder...)
+
+	var geminiTemplate *config.LLMProviderConf
+	for _, name := range order {
+		if p, ok := llmCfg.Providers[name]; ok {
+			addCandidate(name, p)
+			if geminiTemplate == nil && (name == "gemini" || strings.Contains(p.BaseURL, "generativelanguage.googleapis.com")) && p.APIKey != "" {
+				cp := p
+				geminiTemplate = &cp
+			}
+		}
+	}
+
+	// Автоматический каскад лёгких резервных моделей Gemini на том же бесплатном ключе
+	// (защита от 503 UNAVAILABLE и таймаутов основной модели в часы пик).
+	if geminiTemplate != nil {
+		for _, fallbackModel := range []string{"gemini-2.5-flash-lite", "gemini-2.0-flash"} {
+			alt := *geminiTemplate
+			alt.Model = fallbackModel
+			addCandidate("gemini:"+fallbackModel, alt)
+		}
+	}
+
+	// Подхватываем любые оставшиеся настроенные провайдеры из карты Providers
+	for name, p := range llmCfg.Providers {
+		addCandidate(name, p)
+	}
+
+	return list
+}
+
+var markdownBoldRe = strings.NewReplacer("**", "")
+
+func sanitizeTelegramLLMHTML(s string) string {
+	s = strings.TrimSpace(s)
+	// Если модель случайно обернула ответ в ```html ... ```
+	s = strings.TrimPrefix(s, "```html")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	s = markdownBoldRe.Replace(s)
+	return strings.TrimSpace(s)
 }
 
 type openAIChatMessage struct {
@@ -48,31 +129,22 @@ type openAIChatResponse struct {
 	} `json:"error,omitempty"`
 }
 
-// GenerateSummary формирует сочный интригующий пост на русском языке для Telegram
+// GenerateSummary формирует сочный интригующий пост на русском языке для Telegram с поддержкой каскада моделей (Fallback)
 func (s *Summarizer) GenerateSummary(ctx context.Context, a Article) (string, error) {
-	if s.llmCfg == nil || s.llmCfg.Providers == nil {
-		return "", fmt.Errorf("llm config not initialized")
+	candidates := buildLLMCandidates(s.llmCfg)
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("no valid llm providers configured")
 	}
 
-	providerName := s.llmCfg.ActiveProvider
-	if providerName == "" {
-		providerName = "gemini"
-	}
-
-	provider, ok := s.llmCfg.Providers[providerName]
-	if !ok || provider.APIKey == "" {
-		return "", fmt.Errorf("provider %s not configured or api_key empty", providerName)
-	}
-
-	systemPrompt := `Ты — главный спортивный редактор и футбольный инсайдер Telegram-канала Football Data Lab.
-Твоя задача — превратить зарубежную новость или инсайд в сочный, интригующий, живой пост для русскоязычной футбольной аудитории.
+	systemPrompt := `Ты — главный спортивный редактор и футбольный аналитик Telegram-канала Football Data Lab.
+Твоя задача — перевести и превратить зарубежную футбольную новость (с английского, испанского, итальянского, немецкого или французского языка) в сочный, живой, аналитический пост для русскоязычной аудитории.
 
 Правила оформления:
-1. Заголовок: Сделай броский заголовок с 1-2 тематическими эмодзи (например: 🚨 ИНСАЙД, 🔥 ТРАНСФЕРНАЯ БОМБА, ⚡️ ОФИЦИАЛЬНО).
-2. Тело поста: 2-3 коротких абзаца. Без канцелярита и воды. Сразу к сути: что произошло, почему это важно для клуба/игрока, какие финансовые или турнирные последствия.
-3. Стиль: Уверенный, ироничный, экспертный тон (как в The Athletic или топовых футбольных пабликах).
-4. Завершение: Задай короткий интригующий вопрос к подписчикам для обсуждения в комментариях.
-5. Не выдумывай факты, которых нет в источнике. Не ставь хэштеги в конце.`
+1. Заголовок: Броский заголовок в теге <b>...</b> с 1-2 тематическими эмодзи (например: 🚨 <b>ИНСАЙД</b>, 🔥 <b>ТРАНСФЕРНАЯ БОМБА</b>, ⚡️ <b>ОФИЦИАЛЬНО</b>, 🧠 <b>ТАКТИКА И ЦИФРЫ</b>).
+2. Тело поста: 2-3 коротких абзаца без воды и канцелярита: суть события, почему это важно для клуба/игрока/тренера, турнирные или финансовые последствия.
+3. Стиль: Уверенный, экспертный, слегка ироничный тон (уровень The Athletic).
+4. Завершение: Короткий вопрос к подписчикам в теге <i>...</i> для обсуждения в комментариях.
+5. Форматирование: Используй ТОЛЬКО HTML-теги Telegram <b> и <i>. НЕ используй Markdown (** или #). Не выдумывай факты, которых нет в источнике, и не ставь хэштеги.`
 
 	userContent := fmt.Sprintf(
 		"Источник: %s\nЗаголовок: %s\nКраткое содержание: %s",
@@ -81,70 +153,81 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, a Article) (string, er
 		a.OriginalLead,
 	)
 
-	reqPayload := openAIChatRequest{
-		Model: provider.Model,
-		Messages: []openAIChatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userContent},
-		},
-		Temperature: 0.7,
-		MaxTokens:   2500,
-	}
-
-	bodyBytes, err := json.Marshal(reqPayload)
-	if err != nil {
-		return "", fmt.Errorf("marshal request: %w", err)
-	}
-
-	baseURL := strings.TrimRight(provider.BaseURL, "/")
-	endpoint := fmt.Sprintf("%s/chat/completions", baseURL)
-
-	var respBytes []byte
-	var lastStatus int
-
-	for attempt := 1; attempt <= 3; attempt++ {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return "", fmt.Errorf("create http request: %w", err)
+	var errs []string
+	for idx, cand := range candidates {
+		maxAttempts := 1
+		if idx == 0 {
+			maxAttempts = 2 // На основной модели делаем 1 повтор при временном 503/таймауте, затем сразу переключаемся на резервную
 		}
 
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", provider.APIKey))
+		reqPayload := openAIChatRequest{
+			Model: cand.Model,
+			Messages: []openAIChatMessage{
+				{Role: "system", Content: systemPrompt},
+				{Role: "user", Content: userContent},
+			},
+			Temperature: 0.65,
+			MaxTokens:   1800,
+		}
 
-		resp, err := s.httpClient.Do(httpReq)
+		bodyBytes, err := json.Marshal(reqPayload)
 		if err != nil {
-			if attempt == 3 {
-				return "", fmt.Errorf("request to %s: %w", providerName, err)
-			}
-			time.Sleep(2 * time.Second)
+			errs = append(errs, fmt.Sprintf("%s: marshal: %v", cand.Name, err))
 			continue
 		}
 
-		respBytes, err = io.ReadAll(resp.Body)
-		lastStatus = resp.StatusCode
-		resp.Body.Close()
+		endpoint := fmt.Sprintf("%s/chat/completions", cand.BaseURL)
 
-		if lastStatus == http.StatusOK {
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: build req: %v", cand.Name, err))
+				break
+			}
+
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", cand.APIKey))
+
+			resp, err := s.httpClient.Do(httpReq)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s (attempt %d): %v", cand.Name, attempt, err))
+				if attempt < maxAttempts {
+					time.Sleep(4 * time.Second)
+					continue
+				}
+				break
+			}
+
+			respBytes, readErr := io.ReadAll(resp.Body)
+			status := resp.StatusCode
+			resp.Body.Close()
+
+			if readErr != nil {
+				errs = append(errs, fmt.Sprintf("%s: read body: %v", cand.Name, readErr))
+				break
+			}
+
+			if status == http.StatusOK {
+				var chatResp openAIChatResponse
+				if uErr := json.Unmarshal(respBytes, &chatResp); uErr == nil && len(chatResp.Choices) > 0 {
+					text := sanitizeTelegramLLMHTML(chatResp.Choices[0].Message.Content)
+					if text != "" {
+						return text, nil
+					}
+				}
+				errs = append(errs, fmt.Sprintf("%s: empty choices", cand.Name))
+				break
+			}
+
+			if (status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests) && attempt < maxAttempts {
+				time.Sleep(5 * time.Second)
+				continue
+			}
+
+			errs = append(errs, fmt.Sprintf("%s: status %d", cand.Name, status))
 			break
 		}
-
-		// 503 (high demand) или 429 (rate limit) — делаем короткую паузу и повторяем
-		if (lastStatus == http.StatusServiceUnavailable || lastStatus == http.StatusTooManyRequests) && attempt < 3 {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		return "", fmt.Errorf("provider %s status %d: %s", providerName, lastStatus, string(respBytes))
 	}
 
-	var chatResp openAIChatResponse
-	if err = json.Unmarshal(respBytes, &chatResp); err != nil {
-		return "", fmt.Errorf("unmarshal chat response: %w", err)
-	}
-
-	if len(chatResp.Choices) == 0 || chatResp.Choices[0].Message.Content == "" {
-		return "", fmt.Errorf("empty choice from provider %s", providerName)
-	}
-
-	return strings.TrimSpace(chatResp.Choices[0].Message.Content), nil
+	return "", fmt.Errorf("all llm candidates failed (%s)", strings.Join(errs, "; "))
 }

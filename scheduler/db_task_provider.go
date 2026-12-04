@@ -148,96 +148,144 @@ func (p *DBTaskProvider) GetDueTasks(ctx context.Context, now time.Time) ([]Publ
 		}
 	}
 
-	// 2. Проверяем пятничный пакет расписания уикенда (weekendHub)
-	// Расписание публикуется в пятницу перед первыми матчами (начиная с 09:00 UTC)
-	if now.Weekday() == time.Friday || now.Weekday() == time.Saturday {
-		hubDue, nextRoundID, err := p.checkWeekendHubDue(ctx, now)
-		if err == nil && hubDue {
-			tasks = append(tasks, PublicationTask{
-				ChannelID:       p.channelID,
-				BotToken:        p.botToken,
-				PublicationType: publisher.PubTypeRoundFixtures,
-				LeagueID:        8, // Флагманская лига — АПЛ
-				RoundID:         nextRoundID,
-				Title:           "Пакет расписания уикенда (Топ-5 лиг)",
-				ExecuteFunc: func(execCtx context.Context) error {
-					var td config.TaskData
-					td.Init()
-					td.Args = config.LineArgs{
-						TaskName: "PublishToTelegram",
-						Type:     "weekendHub",
-						LeagueId: 8,
-						RoundId:  nextRoundID,
-						Publish:  true,
+	// 2. Универсальная проверка анонсов полноценных туров (без привязки к пятнице и без зависимости от АПЛ)
+	// Анонсы разрешены начиная с 09:00 UTC, чтобы не пересекаться с утренними итогами туров в 05:00 UTC.
+	nowUTC := now.UTC()
+	var clusterRoundCands []analytics.UpcomingRoundCandidate
+	anyFullRoundDueNow := false
+
+	if nowUTC.Hour() >= 9 {
+		for _, leagueID := range p.leagues {
+			cand, err := analytics.GetUpcomingFullRoundCandidate(ctx, p.pool, leagueID, nowUTC)
+			if err != nil || cand == nil {
+				continue
+			}
+
+			if p.storage != nil {
+				already, aErr := p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeRoundFixtures, cand.LeagueID, cand.RoundID)
+				if aErr == nil && already {
+					continue
+				}
+			}
+
+			timeToMatch := cand.FirstKickoff.Sub(nowUTC)
+			if timeToMatch <= 0 || timeToMatch > 60*time.Hour {
+				continue
+			}
+
+			clusterRoundCands = append(clusterRoundCands, *cand)
+
+			// Проверяем, наступил ли момент выпуска анонса для этой лиги (<= 36 часов до первого свистка)
+			if timeToMatch <= 36*time.Hour {
+				// Защита при турах «внахлёст»: если предыдущий тур этой же лиги закончился вчера вечером
+				// (и его итоги выходили сегодня утром в 05:00 UTC), а новый тур стартует только завтра (> 14ч),
+				// ждём вечернего слота 17:00 UTC!
+				waitEveningSlot := false
+				if timeToMatch > 14*time.Hour && cand.PrevRoundLastKickoff != nil {
+					sincePrev := nowUTC.Sub(*cand.PrevRoundLastKickoff)
+					if sincePrev >= 0 && sincePrev < 24*time.Hour && nowUTC.Hour() < 17 {
+						waitEveningSlot = true
 					}
-					return publisher.Dispatch(execCtx, td)
-				},
-			})
+				}
+				if !waitEveningSlot {
+					anyFullRoundDueNow = true
+				}
+			}
+		}
+
+		if anyFullRoundDueNow && len(clusterRoundCands) > 0 {
+			if len(clusterRoundCands) >= 2 {
+				// Играют 2 и более лиг в текущем окне — выпускаем сводный пакет (Альбом + Нативная таблица)
+				first := clusterRoundCands[0]
+				tasks = append(tasks, PublicationTask{
+					ChannelID:       p.channelID,
+					BotToken:        p.botToken,
+					PublicationType: publisher.PubTypeRoundFixtures,
+					LeagueID:        first.LeagueID,
+					SeasonID:        first.SeasonID,
+					RoundID:         first.RoundID,
+					Title:           fmt.Sprintf("Пакет расписания туров (%d лиг)", len(clusterRoundCands)),
+					ExecuteFunc: func(execCtx context.Context) error {
+						var td config.TaskData
+						td.Init()
+						td.Args = config.LineArgs{
+							TaskName: "PublishToTelegram",
+							Type:     "weekendHub",
+							Publish:  true,
+						}
+						return publisher.Dispatch(execCtx, td)
+					},
+				})
+			} else {
+				// Играет ровно 1 лига (например, сольный мидвик-тур АПЛ) — выпускаем сольный анонс тура этой лиги
+				solo := clusterRoundCands[0]
+				tasks = append(tasks, PublicationTask{
+					ChannelID:       p.channelID,
+					BotToken:        p.botToken,
+					PublicationType: publisher.PubTypeRoundFixtures,
+					LeagueID:        solo.LeagueID,
+					SeasonID:        solo.SeasonID,
+					RoundID:         solo.RoundID,
+					Title:           fmt.Sprintf("%s — Тур %s: Анонс расписания", solo.LeagueName, solo.RoundName),
+					ExecuteFunc: func(execCtx context.Context) error {
+						var td config.TaskData
+						td.Init()
+						td.Args = config.LineArgs{
+							TaskName: "PublishToTelegram",
+							Type:     "roundFixtures",
+							LeagueId: solo.LeagueID,
+							RoundId:  solo.RoundID,
+							Publish:  true,
+						}
+						return publisher.Dispatch(execCtx, td)
+					},
+				})
+			}
+		}
+
+		// 3. Проверка одиночных вынесенных / перенесённых матчей дня (например, 2 матча 23-го тура Ла Лиги посреди недели)
+		resched, rErr := analytics.GetUpcomingRescheduledFixtures(ctx, p.pool, p.leagues, nowUTC, "ru")
+		if rErr == nil && len(resched) > 0 {
+			var filteredResched []analytics.RescheduledFixtureItem
+			for _, it := range resched {
+				if p.storage != nil {
+					if already, aErr := p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeRoundFixtures, it.LeagueID, it.RoundID); aErr == nil && already {
+						continue
+					}
+				}
+				filteredResched = append(filteredResched, it)
+			}
+
+			if len(filteredResched) > 0 {
+				dateKey := 0
+				_, _ = fmt.Sscanf(filteredResched[0].FixtureStart.UTC().Format("20060102"), "%d", &dateKey)
+				alreadyDay := false
+				if p.storage != nil && dateKey > 0 {
+					alreadyDay, _ = p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeRescheduledFixtures, 0, dateKey)
+				}
+				if !alreadyDay && dateKey > 0 {
+					tasks = append(tasks, PublicationTask{
+						ChannelID:       p.channelID,
+						BotToken:        p.botToken,
+						PublicationType: publisher.PubTypeRescheduledFixtures,
+						LeagueID:        0,
+						RoundID:         dateKey,
+						Title:           fmt.Sprintf("Анонс вынесенных/перенесённых матчей дня (%d матчей)", len(filteredResched)),
+						ExecuteFunc: func(execCtx context.Context) error {
+							var td config.TaskData
+							td.Init()
+							td.Args = config.LineArgs{
+								TaskName: "PublishToTelegram",
+								Type:     "rescheduledFixtures",
+								Publish:  true,
+							}
+							return publisher.Dispatch(execCtx, td)
+						},
+					})
+				}
+			}
 		}
 	}
 
 	return tasks, nil
-}
-
-// checkWeekendHubDue определяет, созрела ли публикация расписания уикенда.
-func (p *DBTaskProvider) checkWeekendHubDue(ctx context.Context, now time.Time) (bool, int, error) {
-	if p.pool == nil {
-		return false, 0, fmt.Errorf("database pool is nil")
-	}
-
-	// Берём контекст АПЛ как флагманской лиги
-	info, err := analytics.GetLeagueSeasonInfo(ctx, p.pool, 8)
-	if err != nil {
-		return false, 0, err
-	}
-
-	if info.NextRoundID == 0 {
-		return false, 0, nil
-	}
-
-	// Проверяем, не публиковался ли уже уикенд-хаб для этого раунда
-	if p.storage != nil {
-		already, err := p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeRoundFixtures, 8, info.NextRoundID)
-		if err == nil && already {
-			return false, info.NextRoundID, nil
-		}
-	}
-
-	// Проверяем время первого матча ближайшего тура
-	var firstMatchKickoff *time.Time
-	queryFirst := `SELECT MIN(starting_at) FROM provider_fixtures WHERE round_id = $1 AND state_id IN (1, 13, 26)`
-	_ = p.pool.QueryRow(ctx, queryFirst, info.NextRoundID).Scan(&firstMatchKickoff)
-
-	if firstMatchKickoff == nil {
-		return false, info.NextRoundID, nil
-	}
-
-	// Если первый матч уже начался, публикация расписания тура устарела (спам).
-	// Помечаем задачу как SKIPPED.
-	if now.After(*firstMatchKickoff) {
-		if p.storage != nil {
-			_ = p.storage.RecordSkipped(ctx, p.channelID, publisher.PubTypeRoundFixtures, 8, info.NextRoundID,
-				fmt.Sprintf("first match kickoff has passed (%s)", firstMatchKickoff.Format("2006-01-02 15:04")))
-		}
-		return false, info.NextRoundID, nil
-	}
-
-	// Публикуем только если первый матч тура действительно состоится на ЭТОМ уикенде (не далее чем через 60 часов).
-	// Это защищает от ложной публикации в пятницу во время паузы на матчи сборных.
-	const maxWeekendWindow = 60 * time.Hour
-	timeToMatch := firstMatchKickoff.Sub(now)
-	if timeToMatch <= 0 || timeToMatch > maxWeekendWindow {
-		return false, info.NextRoundID, nil
-	}
-
-	if timeToMatch <= 12*time.Hour {
-		return true, info.NextRoundID, nil
-	}
-
-	fridayMorning := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, time.UTC)
-	if now.Weekday() == time.Friday && (now.Equal(fridayMorning) || now.After(fridayMorning)) {
-		return true, info.NextRoundID, nil
-	}
-
-	return false, info.NextRoundID, nil
 }

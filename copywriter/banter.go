@@ -42,18 +42,57 @@ func GenerateBanterPostHTML(a analytics.MatchAnomaly, matchesURL string, tableUR
 	return generateBanterDeterministic(a, footer)
 }
 
-func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analytics.MatchAnomaly, footer string) (string, error) {
+func buildBanterLLMCandidates(llmCfg *config.LLMConf) []config.LLMProviderConf {
 	if llmCfg == nil || len(llmCfg.Providers) == 0 {
-		return "", fmt.Errorf("llm not configured")
+		return nil
+	}
+	seen := make(map[string]bool)
+	var list []config.LLMProviderConf
+	add := func(p config.LLMProviderConf) {
+		if p.APIKey == "" || p.BaseURL == "" || p.Model == "" {
+			return
+		}
+		key := strings.TrimRight(p.BaseURL, "/") + "|" + p.Model
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		list = append(list, p)
 	}
 
-	providerName := llmCfg.ActiveProvider
-	if providerName == "" {
-		providerName = "gemini"
+	order := []string{llmCfg.ActiveProvider}
+	if order[0] == "" {
+		order[0] = "gemini"
 	}
-	provider, ok := llmCfg.Providers[providerName]
-	if !ok || provider.APIKey == "" {
-		return "", fmt.Errorf("llm provider %s missing api key", providerName)
+	order = append(order, llmCfg.FallbackOrder...)
+
+	var geminiBase *config.LLMProviderConf
+	for _, name := range order {
+		if p, ok := llmCfg.Providers[name]; ok {
+			add(p)
+			if geminiBase == nil && (name == "gemini" || strings.Contains(p.BaseURL, "generativelanguage.googleapis.com")) && p.APIKey != "" {
+				cp := p
+				geminiBase = &cp
+			}
+		}
+	}
+	if geminiBase != nil {
+		for _, fm := range []string{"gemini-2.5-flash-lite", "gemini-2.0-flash"} {
+			cp := *geminiBase
+			cp.Model = fm
+			add(cp)
+		}
+	}
+	for _, p := range llmCfg.Providers {
+		add(p)
+	}
+	return list
+}
+
+func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analytics.MatchAnomaly, footer string) (string, error) {
+	candidates := buildBanterLLMCandidates(llmCfg)
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("llm not configured")
 	}
 
 	hXG := 0.0
@@ -106,58 +145,59 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 		a.HomeSaves, a.AwaySaves,
 	)
 
-	reqBody := chatRequest{
-		Model: provider.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		Temperature: 0.65,
-		MaxTokens:   1200,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return "", err
-	}
-
-	baseURL := strings.TrimRight(provider.BaseURL, "/")
-	endpoint := fmt.Sprintf("%s/chat/completions", baseURL)
-
 	client := &http.Client{Timeout: 18 * time.Second}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", provider.APIKey))
+	for _, provider := range candidates {
+		reqBody := chatRequest{
+			Model: provider.Model,
+			Messages: []chatMessage{
+				{Role: "system", Content: systemPrompt},
+				{Role: "user", Content: userPrompt},
+			},
+			Temperature: 0.65,
+			MaxTokens:   1200,
+		}
 
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+		bodyBytes, err := json.Marshal(reqBody)
+		if err != nil {
+			continue
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("llm status %d", resp.StatusCode)
+		baseURL := strings.TrimRight(provider.BaseURL, "/")
+		endpoint := fmt.Sprintf("%s/chat/completions", baseURL)
+
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			continue
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", provider.APIKey))
+
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			continue
+		}
+
+		respBytes, readErr := io.ReadAll(resp.Body)
+		status := resp.StatusCode
+		resp.Body.Close()
+
+		if readErr != nil || status != http.StatusOK {
+			continue
+		}
+
+		var chatResp chatResponse
+		if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+			continue
+		}
+
+		content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
+		content = strings.ReplaceAll(content, "**", "")
+		if content != "" {
+			return fmt.Sprintf("%s\n\n%s", content, footer), nil
+		}
 	}
 
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	var chatResp chatResponse
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return "", fmt.Errorf("empty llm response")
-	}
-
-	content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
-	if content == "" {
-		return "", fmt.Errorf("blank llm content")
-	}
-
-	return fmt.Sprintf("%s\n\n%s", content, footer), nil
+	return "", fmt.Errorf("all llm candidates failed")
 }
 
 func generateBanterDeterministic(a analytics.MatchAnomaly, footer string) string {

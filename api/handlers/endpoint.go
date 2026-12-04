@@ -3,7 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
-	"net/url"
+	netURL "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -120,7 +120,7 @@ func RequestEndpoint(taskData config.TaskData) {
 	var rateLimit RateLimit
 	paginationData.Init()
 	rateLimit.Init()
-	getParams := url.Values{}
+	getParams := netURL.Values{}
 	for k, v := range db.Prov.Params {
 		getParams[k] = append([]string(nil), v...)
 	}
@@ -167,8 +167,15 @@ func RequestEndpoint(taskData config.TaskData) {
 		//getParams.Del("include")
 		//getParams.Del("filters")
 		url = replaceToken(url, taskData.Replace)
-		// request to provider endpoint
-		fmt.Println(url)
+		// request to provider endpoint (mask api_token in console output)
+		if parsedU, pErr := netURL.Parse(url); pErr == nil {
+			q := parsedU.Query()
+			if q.Has("api_token") {
+				q.Set("api_token", "***")
+				parsedU.RawQuery = q.Encode()
+			}
+			fmt.Println(parsedU.String())
+		}
 		resp, err := client.RequestToEndpoint(url)
 		if err != nil {
 			logs.ErrorLog(taskData.Name(), "RequestToEndpoint", err)

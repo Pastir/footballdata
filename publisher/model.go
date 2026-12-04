@@ -17,8 +17,9 @@ const (
 	PubTypeFacts         PublicationType = "facts"
 	PubTypePrediction    PublicationType = "prediction"
 	PubTypeExpress       PublicationType = "express"
-	PubTypeInsight       PublicationType = "insight"
-	PubTypeBanter        PublicationType = "banter"
+	PubTypeInsight             PublicationType = "insight"
+	PubTypeBanter              PublicationType = "banter"
+	PubTypeRescheduledFixtures PublicationType = "rescheduled_fixtures"
 )
 
 // PublicationStatus определяет статус жизненного цикла публикации.

@@ -446,33 +446,15 @@ func dispatchWeekendHub(ctx context.Context, taskData config.TaskData, log *zap.
 	fmt.Printf("🚀 Запуск подготовки сводного уикенд-гида для 5 топ-лиг (Publish=%v, Force=%v, ScheduleOnly=%v, AlbumOnly=%v)...\n",
 		taskData.GetPublish(), taskData.GetForce(), scheduleOnly, albumOnly)
 
-	flagshipLeagueID := 8
-	flagshipSeasonID := 0
-	flagshipRoundID := taskData.GetRoundId()
-	if fInfo, fErr := analytics.GetLeagueSeasonInfo(ctx, pool, flagshipLeagueID); fErr == nil {
-		flagshipSeasonID = fInfo.SeasonID
-		if flagshipRoundID == 0 {
-			if fInfo.NextRoundID > 0 {
-				flagshipRoundID = fInfo.NextRoundID
-			} else {
-				flagshipRoundID = fInfo.CurrRoundID
-			}
-		}
+	type announcedRoundRef struct {
+		LeagueID   int
+		LeagueName string
+		SeasonID   int
+		RoundID    int
 	}
-
-	if taskData.GetPublish() && !taskData.GetForce() && flagshipRoundID > 0 {
-		if storage := getStorage(ctx); storage != nil {
-			cID, _ := strconv.ParseInt(tg.ChannelID, 10, 64)
-			if already, err := storage.IsAlreadyPublished(ctx, cID, PubTypeRoundFixtures, flagshipLeagueID, flagshipRoundID); err == nil && already {
-				log.Info("weekend hub already published, skipping duplicate",
-					zap.Int("league_id", flagshipLeagueID),
-					zap.Int("round_id", flagshipRoundID),
-				)
-				fmt.Printf("ℹ️ Уикенд-хаб (лига %d, тур %d) уже был опубликован. Для повторной отправки укажите -force\n", flagshipLeagueID, flagshipRoundID)
-				return nil
-			}
-		}
-	}
+	var includedRounds []announcedRoundRef
+	storage := getStorage(ctx)
+	channelIDInt, _ := strconv.ParseInt(tg.ChannelID, 10, 64)
 
 	for idx, l := range top5Leagues {
 		info, err := analytics.GetLeagueSeasonInfo(ctx, pool, l.id)
@@ -481,33 +463,57 @@ func dispatchWeekendHub(ctx context.Context, taskData config.TaskData, log *zap.
 			continue
 		}
 		info.Locale = "ru"
+		info.NextRoundID = 0 // позволяем GetNextRoundFixtures выбрать актуальный предстоящий тур по реальным NS-матчам
 
-		matches, err := analytics.GetNextRoundFixtures(ctx, pool, &info)
-		if err != nil || len(matches) == 0 {
-			log.Error("no upcoming fixtures found for league", zap.Int("league_id", l.id), zap.Error(err))
+		rawMatches, err := analytics.GetNextRoundFixtures(ctx, pool, &info)
+		if err != nil || len(rawMatches) == 0 {
+			log.Info("no upcoming fixtures found for league", zap.Int("league_id", l.id), zap.Error(err))
 			continue
 		}
 
-		// Защита от пауз на матчи сборных: если первый матч тура лиги более чем через 96 часов (4 суток)
-		// и не передан флаг -force, пропускаем эту лигу, так как на текущем уикенде она не играет.
-		if !taskData.GetForce() {
-			firstMatchStart := matches[0].FixtureStart
-			for _, m := range matches {
-				if m.FixtureStart.Before(firstMatchStart) {
-					firstMatchStart = m.FixtureStart
-				}
-			}
-			if time.Until(firstMatchStart) > 96*time.Hour {
-				log.Info("skipping league in weekend hub: next round is on international/cup break (>96h away)",
-					zap.Int("league_id", l.id),
-					zap.String("league_name", l.name),
-					zap.Time("first_match_utc", firstMatchStart.UTC()),
-				)
-				fmt.Printf("⏳ [%s] Пропуск: ближайший тур начнётся только %s UTC (пауза в чемпионате)\n",
-					l.name, firstMatchStart.UTC().Format("02.01 15:04"))
+		roundID := rawMatches[0].RoundID
+
+		// По-лиговая проверка идемпотентности (никакой завязки только на АПЛ!)
+		if taskData.GetPublish() && !taskData.GetForce() && storage != nil && roundID > 0 {
+			if already, aErr := storage.IsAlreadyPublished(ctx, channelIDInt, PubTypeRoundFixtures, l.id, roundID); aErr == nil && already {
+				fmt.Printf("ℹ️ [%s] Тур %s (ID=%d) уже был анонсирован ранее — пропуск.\n", l.name, rawMatches[0].RoundName, roundID)
 				continue
 			}
 		}
+
+		// Оставляем только предстоящие (не начавшиеся) матчи этого тура в горизонте ближайших 108 часов
+		var matches []analytics.NextRoundMatch
+		for _, m := range rawMatches {
+			st := "NS"
+			if m.StateShort != nil && *m.StateShort != "" {
+				st = *m.StateShort
+			}
+			if !taskData.GetForce() {
+				if st != "NS" && st != "TBA" && st != "DELAYED" {
+					continue
+				}
+				if time.Until(m.FixtureStart) > 108*time.Hour || time.Until(m.FixtureStart) < -30*time.Minute {
+					continue
+				}
+			}
+			matches = append(matches, m)
+		}
+
+		// В сводный пакет туров включаем только полноценные туры (>= 5 матчей), если не указан -force
+		if !taskData.GetForce() && len(matches) < 5 {
+			fmt.Printf("⏳ [%s] Пропуск в сводном пакете: в ближайшем окне менее 5 матчей тура (%d)\n", l.name, len(matches))
+			continue
+		}
+		if len(matches) == 0 {
+			continue
+		}
+
+		includedRounds = append(includedRounds, announcedRoundRef{
+			LeagueID:   l.id,
+			LeagueName: l.name,
+			SeasonID:   info.SeasonID,
+			RoundID:    roundID,
+		})
 
 		// Standings map for ranks
 		standingsMap := make(map[int64]int)
@@ -628,14 +634,26 @@ func dispatchWeekendHub(ctx context.Context, taskData config.TaskData, log *zap.
 		return nil
 	}
 
+	isMidweek := false
+	wd := time.Now().UTC().Weekday()
+	if wd == time.Monday || wd == time.Tuesday || wd == time.Wednesday {
+		isMidweek = true
+	}
+	hubHeadline := "🔥 <b>ГЛАВНЫЕ МАТЧИ УИКЕНДА В ТОП-ЛИГАХ</b>"
+	if len(includedRounds) == 5 && !isMidweek {
+		hubHeadline = "🔥 <b>ГЛАВНЫЕ МАТЧИ УИКЕНДА В ТОП-5 ЛИГАХ</b>"
+	} else if isMidweek {
+		hubHeadline = "🔥 <b>ГЛАВНЫЕ МАТЧИ МИДВИК-ТУРА В ТОП-ЛИГАХ</b>"
+	}
+
 	// 1. Формирование подписи к медиа-альбому (< 750 символов)
 	var albumCap strings.Builder
 	if !scheduleOnly {
 		if topMatchesHub || !albumOnly {
-			albumCap.WriteString("🔥 <b>ГЛАВНЫЕ МАТЧИ УИКЕНДА В ТОП-5 ЛИГАХ</b>\n")
+			albumCap.WriteString(hubHeadline + "\n")
 			albumCap.WriteString("⬇️ <i>Время начала (UTC) и котировки 1·X·2 — в таблице ниже.</i>")
 		} else {
-			albumCap.WriteString("🔥 <b>ГЛАВНЫЕ МАТЧИ УИКЕНДА В ТОП-5 ЛИГАХ</b>\n")
+			albumCap.WriteString(hubHeadline + "\n")
 			albumCap.WriteString("<i>Время начала указано по UTC</i>\n\n")
 
 			teamColWidth := 11
@@ -675,14 +693,24 @@ func dispatchWeekendHub(ctx context.Context, taskData config.TaskData, log *zap.
 		botToken := tg.BotToken
 
 		var albumMsgIDs []int64
-		if !scheduleOnly {
-			fmt.Printf("📤 Отправка Этапа 1: Медиа-альбом из %d карточек центральных матчей с табличной подписью...\n", len(cardPaths))
-			var err error
-			albumMsgIDs, err = SendMediaGroup(ctx, botToken, channelID, cardPaths, albumCap.String())
-			if err != nil {
-				return fmt.Errorf("sendMediaGroup failed: %w", err)
+		if !scheduleOnly && len(cardPaths) > 0 {
+			if len(cardPaths) == 1 {
+				fmt.Printf("📤 Отправка Этапа 1: Карточка центрального матча...\n")
+				singleID, err := SendPhotoWithKeyboard(ctx, botToken, channelID, albumCap.String(), cardPaths[0], keyboard)
+				if err != nil {
+					return fmt.Errorf("sendPhoto failed: %w", err)
+				}
+				albumMsgIDs = []int64{singleID}
+				fmt.Printf("✅ Карточка опубликована (ID=%d)\n", singleID)
+			} else {
+				fmt.Printf("📤 Отправка Этапа 1: Медиа-альбом из %d карточек центральных матчей с табличной подписью...\n", len(cardPaths))
+				var err error
+				albumMsgIDs, err = SendMediaGroup(ctx, botToken, channelID, cardPaths, albumCap.String())
+				if err != nil {
+					return fmt.Errorf("sendMediaGroup failed: %w", err)
+				}
+				fmt.Printf("✅ Альбом опубликован (сообщений: %d, первое ID=%d)\n", len(albumMsgIDs), albumMsgIDs[0])
 			}
-			fmt.Printf("✅ Альбом опубликован (сообщений: %d, первое ID=%d)\n", len(albumMsgIDs), albumMsgIDs[0])
 
 			time.Sleep(1500 * time.Millisecond)
 		} else {
@@ -721,42 +749,33 @@ func dispatchWeekendHub(ctx context.Context, taskData config.TaskData, log *zap.
 			fmt.Println("ℹ️ Пропуск Этапа 2 (Расписание): режим публикации только альбома.")
 		}
 
-		// Фиксация в БД telegram_publications
-		storage := getStorage(ctx)
+		// Фиксация в БД telegram_publications для КАЖДОЙ вошедшей лиги (чтобы ни одна лига не задублировалась и не блокировала остальные)
 		if storage != nil {
-			cID, _ := strconv.ParseInt(tg.ChannelID, 10, 64)
-			if !scheduleOnly && len(albumMsgIDs) > 0 {
-				firstMsg := albumMsgIDs[0]
-				_, _ = storage.Create(ctx, &Publication{
-					ChannelID:       cID,
-					MessageID:       &firstMsg,
-					PublicationType: PubTypeRoundFixtures,
-					LeagueID:        &flagshipLeagueID,
-					SeasonID:        &flagshipSeasonID,
-					RoundID:         &flagshipRoundID,
-					Title:           "Главные матчи уикенда (Топ-5 лиг) — Альбом",
-					TextContent:     albumCap.String(),
-					MediaType:       MediaTypePhoto,
-					Status:          StatusPublished,
-				})
+			var primaryMsgID int64
+			if schedMsgID > 0 {
+				primaryMsgID = schedMsgID
+			} else if len(albumMsgIDs) > 0 {
+				primaryMsgID = albumMsgIDs[0]
 			}
-			if !albumOnly && schedMsgID > 0 {
-				schedTitle := "Расписание уикенда (Топ-5 лиг) — Нативная таблица"
-				if topMatchesTableOnly || topMatchesHub {
-					schedTitle = "Главные матчи уикенда (Топ-5 лиг) — Нативная таблица"
+
+			if primaryMsgID > 0 {
+				for _, ref := range includedRounds {
+					lID := ref.LeagueID
+					sID := ref.SeasonID
+					rID := ref.RoundID
+					_, _ = storage.Create(ctx, &Publication{
+						ChannelID:       channelIDInt,
+						MessageID:       &primaryMsgID,
+						PublicationType: PubTypeRoundFixtures,
+						LeagueID:        &lID,
+						SeasonID:        &sID,
+						RoundID:         &rID,
+						Title:           fmt.Sprintf("%s — Расписание тура (пакет)", ref.LeagueName),
+						TextContent:     "Multi-League Schedule Hub",
+						MediaType:       MediaTypeText,
+						Status:          StatusPublished,
+					})
 				}
-				_, _ = storage.Create(ctx, &Publication{
-					ChannelID:       cID,
-					MessageID:       &schedMsgID,
-					PublicationType: PubTypeRoundFixtures,
-					LeagueID:        &flagshipLeagueID,
-					SeasonID:        &flagshipSeasonID,
-					RoundID:         &flagshipRoundID,
-					Title:           schedTitle,
-					TextContent:     "Native Rich Message Table",
-					MediaType:       MediaTypeText,
-					Status:          StatusPublished,
-				})
 			}
 		}
 	} else {
@@ -960,5 +979,203 @@ func buildTopMatchesOnlyRichTable(centralMatches []centralMatchInfo) RichMessage
 	})
 
 	return RichMessagePayload{Blocks: blocks}
+}
+
+// dispatchRescheduledFixtures формирует и публикует анонс одиночных вынесенных вперёд
+// или перенесённых из прошлого матчей дня с явным указанием номера тура.
+func dispatchRescheduledFixtures(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
+	pool := db.DBx.PGxPool
+	if pool == nil {
+		return fmt.Errorf("database pool is not initialized")
+	}
+
+	leagues := []int{8, 564, 384, 82, 301}
+	if taskData.GetLeagueId() > 0 {
+		leagues = []int{taskData.GetLeagueId()}
+	}
+
+	now := time.Now().UTC()
+	rawItems, err := analytics.GetUpcomingRescheduledFixtures(ctx, pool, leagues, now, taskData.GetLocale())
+	if err != nil {
+		return fmt.Errorf("GetUpcomingRescheduledFixtures: %w", err)
+	}
+
+	storage := getStorage(ctx)
+	var channelIDInt int64
+	if config.Config.TG != nil {
+		channelIDInt, _ = strconv.ParseInt(config.Config.TG.ChannelID, 10, 64)
+	}
+
+	// Исключаем матчи, чей тур уже был анонсирован как полноценный тур
+	var items []analytics.RescheduledFixtureItem
+	for _, it := range rawItems {
+		if !taskData.GetForce() && storage != nil && channelIDInt != 0 {
+			if already, aErr := storage.IsAlreadyPublished(ctx, channelIDInt, PubTypeRoundFixtures, it.LeagueID, it.RoundID); aErr == nil && already {
+				continue
+			}
+		}
+		items = append(items, it)
+	}
+
+	if len(items) == 0 {
+		fmt.Println("ℹ️ На ближайшие 20 часов одиночных вынесенных или перенесённых матчей не найдено.")
+		return nil
+	}
+
+	dateKey, _ := strconv.Atoi(items[0].FixtureStart.UTC().Format("20060102"))
+	if taskData.GetPublish() && !taskData.GetForce() && storage != nil && channelIDInt != 0 && dateKey > 0 {
+		if already, aErr := storage.IsAlreadyPublished(ctx, channelIDInt, PubTypeRescheduledFixtures, 0, dateKey); aErr == nil && already {
+			fmt.Printf("ℹ️ Анонс вынесенных/перенесённых матчей за %d уже был опубликован.\n", dateKey)
+			return nil
+		}
+	}
+
+	leagueMeta := map[int]struct {
+		name string
+		flag string
+	}{
+		8:   {name: "Премьер-лига", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿"},
+		564: {name: "Ла Лига", flag: "🇪🇸"},
+		384: {name: "Серия А", flag: "🇮🇹"},
+		82:  {name: "Бундеслига", flag: "🇩🇪"},
+		301: {name: "Лига 1", flag: "🇫🇷"},
+	}
+
+	// Подгружаем текущие позиции команд в таблицах соответствующих лиг
+	ranksByLeague := make(map[int]map[int64]int)
+	for _, it := range items {
+		if _, loaded := ranksByLeague[it.LeagueID]; !loaded {
+			ranksByLeague[it.LeagueID] = make(map[int64]int)
+			if lInfo, lErr := analytics.GetLeagueSeasonInfo(ctx, pool, it.LeagueID); lErr == nil {
+				if stRows, sErr := analytics.GetCurrentStandings(ctx, pool, &lInfo); sErr == nil {
+					for _, st := range stRows {
+						ranksByLeague[it.LeagueID][st.TeamID] = st.Position
+					}
+				}
+			}
+		}
+	}
+
+	type roundGroupKey struct {
+		LeagueID   int
+		RoundID    int
+		RoundName  string
+		IsAdvanced bool
+	}
+	var orderedKeys []roundGroupKey
+	grouped := make(map[roundGroupKey][]analytics.RescheduledFixtureItem)
+	for _, it := range items {
+		k := roundGroupKey{
+			LeagueID:   it.LeagueID,
+			RoundID:    it.RoundID,
+			RoundName:  it.RoundName,
+			IsAdvanced: it.IsAdvanced,
+		}
+		if _, exists := grouped[k]; !exists {
+			orderedKeys = append(orderedKeys, k)
+		}
+		grouped[k] = append(grouped[k], it)
+	}
+
+	var b strings.Builder
+	if len(orderedKeys) == 1 {
+		g := orderedKeys[0]
+		lm := leagueMeta[g.LeagueID]
+		if g.IsAdvanced {
+			if len(grouped[g]) == 1 {
+				b.WriteString(fmt.Sprintf("%s ⚡ <b>%s: ВЫНЕСЕННЫЙ МАТЧ %s-ГО ТУРА</b>\n", lm.flag, strings.ToUpper(lm.name), g.RoundName))
+			} else {
+				b.WriteString(fmt.Sprintf("%s ⚡ <b>%s: ВЫНЕСЕННЫЕ МАТЧИ %s-ГО ТУРА</b>\n", lm.flag, strings.ToUpper(lm.name), g.RoundName))
+			}
+		} else {
+			if len(grouped[g]) == 1 {
+				b.WriteString(fmt.Sprintf("%s 🗓 <b>%s: ПЕРЕНЕСЁННЫЙ МАТЧ %s-ГО ТУРА</b>\n", lm.flag, strings.ToUpper(lm.name), g.RoundName))
+			} else {
+				b.WriteString(fmt.Sprintf("%s 🗓 <b>%s: ПЕРЕНЕСЁННЫЕ МАТЧИ %s-ГО ТУРА</b>\n", lm.flag, strings.ToUpper(lm.name), g.RoundName))
+			}
+		}
+		b.WriteString("<i>Время начала указано по UTC</i>\n\n")
+	} else {
+		b.WriteString("⚡ <b>ВЫНЕСЕННЫЕ И ПЕРЕНЕСЁННЫЕ МАТЧИ ДНЯ</b>\n")
+		b.WriteString("<i>Время начала указано по UTC</i>\n\n")
+	}
+
+	for idx, g := range orderedKeys {
+		if len(orderedKeys) > 1 {
+			lm := leagueMeta[g.LeagueID]
+			kindLabel := fmt.Sprintf("Перенесённые матчи %s-го тура", g.RoundName)
+			if g.IsAdvanced {
+				kindLabel = fmt.Sprintf("Вынесенные матчи %s-го тура", g.RoundName)
+			}
+			b.WriteString(fmt.Sprintf("%s <b>%s · %s</b>\n", lm.flag, lm.name, kindLabel))
+		}
+
+		for _, m := range grouped[g] {
+			hLabel := m.TeamHomeName
+			if r := ranksByLeague[m.LeagueID][m.TeamHomeID]; r > 0 {
+				hLabel = fmt.Sprintf("%s (#%d)", m.TeamHomeName, r)
+			}
+			aLabel := m.TeamAwayName
+			if r := ranksByLeague[m.LeagueID][m.TeamAwayID]; r > 0 {
+				aLabel = fmt.Sprintf("%s (#%d)", m.TeamAwayName, r)
+			}
+
+			b.WriteString(fmt.Sprintf("• <code>%s</code> <b>%s — %s</b>\n",
+				m.FixtureStart.UTC().Format("15:04"), hLabel, aLabel))
+			if m.OddsHome != "" && m.OddsDraw != "" && m.OddsAway != "" {
+				b.WriteString(fmt.Sprintf("   <i>Котировки 1·X·2:</i> <code>%s · %s · %s</code>\n", m.OddsHome, m.OddsDraw, m.OddsAway))
+			}
+		}
+		if idx < len(orderedKeys)-1 {
+			b.WriteString("\n")
+		}
+	}
+
+	botUser := "football_data_lab_bot"
+	shortName := "data_lab"
+	if config.Config.WebApp != nil {
+		if config.Config.WebApp.BotUsername != "" {
+			botUser = strings.TrimPrefix(config.Config.WebApp.BotUsername, "@")
+		}
+		if config.Config.WebApp.BotShortName != "" {
+			shortName = config.Config.WebApp.BotShortName
+		}
+	}
+	miniAppURL := fmt.Sprintf("https://t.me/%s/%s", botUser, shortName)
+	b.WriteString(fmt.Sprintf("\n📊 <a href=\"%s\">Статистика команд, форма и H2H в Mini App</a>", miniAppURL))
+
+	postText := b.String()
+	if !taskData.GetPublish() {
+		fmt.Printf("\n=== [DRY-RUN] ВЫНЕСЕННЫЕ / ПЕРЕНЕСЁННЫЕ МАТЧИ ===\n%s\n=================================================\n", postText)
+		return nil
+	}
+
+	tg := config.Config.TG
+	if tg == nil || tg.BotToken == "" || tg.ChannelID == "" {
+		return fmt.Errorf("telegram configuration missing")
+	}
+
+	msgID, err := SendTextMessageWithKeyboardAndPreview(ctx, tg.BotToken, tg.ChannelID, postText, nil, &LinkPreviewOptions{IsDisabled: true})
+	if err != nil {
+		return fmt.Errorf("send rescheduled fixtures post: %w", err)
+	}
+
+	if storage != nil && dateKey > 0 {
+		zeroLeague := 0
+		_, _ = storage.Create(ctx, &Publication{
+			ChannelID:       channelIDInt,
+			MessageID:       &msgID,
+			PublicationType: PubTypeRescheduledFixtures,
+			LeagueID:        &zeroLeague,
+			RoundID:         &dateKey,
+			Title:           fmt.Sprintf("Вынесенные/перенесённые матчи дня (%d)", dateKey),
+			TextContent:     postText,
+			MediaType:       MediaTypeText,
+			Status:          StatusPublished,
+		})
+	}
+
+	fmt.Printf("✅ Анонс вынесенных/перенесённых матчей опубликован (ID=%d)!\n", msgID)
+	return nil
 }
 

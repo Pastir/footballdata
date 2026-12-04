@@ -48,6 +48,32 @@ func TestCalculateHypeScore(t *testing.T) {
 			minScore: 10,
 			maxScore: 35,
 		},
+		{
+			name:     "Word boundary - Cabango and Championship ignored (no false 'ban' match)",
+			title:    "Cardiff boss sickened by racist abuse of Cabango",
+			lead:     "Championship club issues statement after Saturday's game.",
+			wantZero: true,
+		},
+		{
+			name:     "Word boundary - 'international' does not trigger Inter Milan club bonus",
+			title:    "Midfielder speaks in international break interview",
+			lead:     "Player reflects on autumn schedule.",
+			minScore: 10,
+			maxScore: 20,
+		},
+		{
+			name:     "Football Daily column ignored",
+			title:    "Football Daily | Jog on, bonito: Brazilian relegation battle grinds to a halt",
+			lead:     "Sign up to our daily newsletter.",
+			wantZero: true,
+		},
+		{
+			name:     "Serie A Italian transfer news scored properly",
+			title:    "Calciomercato Napoli, Conte chiede un nuovo colpo: visite mediche fissate",
+			lead:     "Accordo vicino per il rinnovo di Kvaratskhelia.",
+			minScore: 80,
+			maxScore: 100,
+		},
 	}
 
 	for _, tt := range tests {

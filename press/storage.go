@@ -71,10 +71,10 @@ func (s *Storage) SaveArticles(ctx context.Context, articles []Article) (int, er
 	return insertedCount, nil
 }
 
-// GetTopDraftArticles возвращает свежие не обработанные статьи со статусом 'draft'
+// GetTopDraftArticles возвращает свежие необработанные статьи за последние 24 часа для ранжирования по HypeScore
 func (s *Storage) GetTopDraftArticles(ctx context.Context, limit int) ([]Article, error) {
-	if limit <= 0 {
-		limit = 10
+	if limit < 80 {
+		limit = 80
 	}
 
 	query := `
@@ -94,6 +94,7 @@ func (s *Storage) GetTopDraftArticles(ctx context.Context, limit int) ([]Article
 			updated_at
 		FROM press_articles
 		WHERE status IN ('draft', 'ready')
+		  AND published_at >= NOW() - INTERVAL '24 hours'
 		ORDER BY published_at DESC, id DESC
 		LIMIT $1
 	`
@@ -134,11 +135,38 @@ func (s *Storage) GetTopDraftArticles(ctx context.Context, limit int) ([]Article
 		a.SummaryRU = sum
 		a.TGMessageID = tgMsg
 		a.HypeScore = CalculateHypeScore(a.OriginalTitle, a.OriginalLead)
-
-		list = append(list, a)
+		a.SourceBadge = SourceBadgeFor(a.Source)
+		if a.HypeScore >= 40 {
+			list = append(list, a)
+		}
 	}
 
 	return list, nil
+}
+
+// GetRecentPublishedTitles возвращает заголовки статей, уже опубликованных за последние 36 часов, для отсева дублей сюжетов.
+func (s *Storage) GetRecentPublishedTitles(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT original_title
+		FROM press_articles
+		WHERE status = 'published'
+		  AND updated_at >= NOW() - INTERVAL '36 hours'
+		ORDER BY updated_at DESC
+		LIMIT 30
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var titles []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err == nil && t != "" {
+			titles = append(titles, t)
+		}
+	}
+	return titles, nil
 }
 
 // UpdateArticleSummary сохраняет сгенерированный текст выжимки

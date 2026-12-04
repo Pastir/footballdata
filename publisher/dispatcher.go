@@ -86,6 +86,8 @@ func Dispatch(ctx context.Context, taskData config.TaskData) error {
 		return dispatchExpress(ctx, taskData, log)
 	case "banter", "anomaly", "anomalyCard", "banterCard":
 		return dispatchBanter(ctx, taskData, log)
+	case "rescheduledFixtures", "postponedFixtures", "midweekSingle":
+		return dispatchRescheduledFixtures(ctx, taskData, log)
 	default:
 		return fmt.Errorf("unsupported -type '%s'. Valid types: table, roundFixtures, schedule5Leagues, roundResults, express, previewMatch, roundDigest, leaders, facts, recalculateStreaks, catalog, syncAll, banter", pubType)
 	}

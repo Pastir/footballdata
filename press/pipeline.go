@@ -52,7 +52,7 @@ func RunPipeline(ctx context.Context, pool *pgxpool.Pool, cfg *config.Conf, publ
 	fmt.Printf("💾 Новых уникальных статей добавлено в БД: %d\n", inserted)
 
 	fmt.Println("🔍 [3/4] Выборка топовых инсайдов для обработки...")
-	topDrafts, err := storage.GetTopDraftArticles(ctx, limit*3)
+	topDrafts, err := storage.GetTopDraftArticles(ctx, 100)
 	if err != nil {
 		return fmt.Errorf("get top draft articles: %w", err)
 	}
@@ -62,21 +62,55 @@ func RunPipeline(ctx context.Context, pool *pgxpool.Pool, cfg *config.Conf, publ
 		return nil
 	}
 
-	// Сортируем кандидатов по HypeScore (самые кликабельные первыми)
+	// Сортируем кандидатов по HypeScore (при равном счёте — более свежие выше)
 	sort.Slice(topDrafts, func(i, j int) bool {
-		return topDrafts[i].HypeScore > topDrafts[j].HypeScore
+		if topDrafts[i].HypeScore != topDrafts[j].HypeScore {
+			return topDrafts[i].HypeScore > topDrafts[j].HypeScore
+		}
+		return topDrafts[i].PublishedAt.After(topDrafts[j].PublishedAt)
 	})
 
-	processCount := limit
-	if processCount > len(topDrafts) {
-		processCount = len(topDrafts)
+	// Отсеиваем дубли сюжетов относительно недавно опубликованных статей и внутри самого батча
+	recentTitles, _ := storage.GetRecentPublishedTitles(ctx)
+	var uniqueDrafts []Article
+	for _, cand := range topDrafts {
+		dup := false
+		for _, pubTitle := range recentTitles {
+			if IsSameStory(cand.OriginalTitle, pubTitle) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			_ = storage.UpdateArticleSummary(ctx, cand.ID, "", "skipped")
+			continue
+		}
+		for _, chosen := range uniqueDrafts {
+			if IsSameStory(cand.OriginalTitle, chosen.OriginalTitle) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			uniqueDrafts = append(uniqueDrafts, cand)
+		}
 	}
 
-	fmt.Printf("⚡ [4/4] Генерация выжимки и публикация (Выбрано статей: %d, Publish: %v)...\n", processCount, publish)
+	if len(uniqueDrafts) == 0 {
+		fmt.Println("ℹ️ Все свежие топовые сюжеты уже освещались в канале за последние 36 часов.")
+		return nil
+	}
+
+	processCount := limit
+	if processCount > len(uniqueDrafts) {
+		processCount = len(uniqueDrafts)
+	}
+
+	fmt.Printf("⚡ [4/4] Генерация выжимки и публикация (Выбрано статей: %d из %d кандидатов, Publish: %v)...\n", processCount, len(uniqueDrafts), publish)
 
 	for i := 0; i < processCount; i++ {
-		article := topDrafts[i]
-		fmt.Printf("👉 Обработка #%d (ID: %d, Score: %d): %s\n", i+1, article.ID, article.HypeScore, article.OriginalTitle)
+		article := uniqueDrafts[i]
+		fmt.Printf("👉 Обработка #%d (ID: %d, Source: %s, Score: %d): %s\n", i+1, article.ID, article.Source, article.HypeScore, article.OriginalTitle)
 
 		_, err := dispatcher.ProcessAndPublishArticle(ctx, article, publish)
 		if err != nil {
