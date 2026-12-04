@@ -23,7 +23,7 @@ type Summarizer struct {
 func NewSummarizer(llmCfg *config.LLMConf) *Summarizer {
 	return &Summarizer{
 		llmCfg:     llmCfg,
-		httpClient: &http.Client{Timeout: 22 * time.Second},
+		httpClient: &http.Client{Timeout: 35 * time.Second},
 	}
 }
 
@@ -78,10 +78,10 @@ func buildLLMCandidates(llmCfg *config.LLMConf) []llmCandidate {
 		}
 	}
 
-	// Автоматический каскад лёгких резервных моделей Gemini на том же бесплатном ключе
-	// (защита от 503 UNAVAILABLE и таймаутов основной модели в часы пик).
+	// Автоматический каскад актуальных лёгких резервных моделей Gemini 3.x на том же бесплатном ключе
+	// (защита от 503 UNAVAILABLE и долгих раздумий основной модели в часы пик).
 	if geminiTemplate != nil {
-		for _, fallbackModel := range []string{"gemini-2.5-flash-lite", "gemini-2.0-flash"} {
+		for _, fallbackModel := range []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"} {
 			alt := *geminiTemplate
 			alt.Model = fallbackModel
 			addCandidate("gemini:"+fallbackModel, alt)
@@ -154,11 +154,8 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, a Article) (string, er
 	)
 
 	var errs []string
-	for idx, cand := range candidates {
+	for _, cand := range candidates {
 		maxAttempts := 1
-		if idx == 0 {
-			maxAttempts = 2 // На основной модели делаем 1 повтор при временном 503/таймауте, затем сразу переключаемся на резервную
-		}
 
 		reqPayload := openAIChatRequest{
 			Model: cand.Model,

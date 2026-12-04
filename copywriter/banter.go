@@ -77,7 +77,7 @@ func buildBanterLLMCandidates(llmCfg *config.LLMConf) []config.LLMProviderConf {
 		}
 	}
 	if geminiBase != nil {
-		for _, fm := range []string{"gemini-2.5-flash-lite", "gemini-2.0-flash"} {
+		for _, fm := range []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"} {
 			cp := *geminiBase
 			cp.Model = fm
 			add(cp)
@@ -145,7 +145,7 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 		a.HomeSaves, a.AwaySaves,
 	)
 
-	client := &http.Client{Timeout: 18 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second}
 	for _, provider := range candidates {
 		reqBody := chatRequest{
 			Model: provider.Model,
