@@ -138,6 +138,7 @@ type rawTeamMatchRow struct {
 	opponentName  string
 	opponentLogo  string
 	result        string // "W", "D", "L"
+	scoreMissing  bool
 }
 
 // ComputeAndSaveTeamStreaks выполняет детерминированный расчёт серий команд
@@ -277,8 +278,8 @@ func fetchTeamChronologicalMatches(ctx context.Context, pool *pgxpool.Pool, team
 		       fpa.participant_id AS away_id,
 		       COALESCE(NULLIF(pta.locale->$2->>'short', ''), NULLIF(pta.locale->$2->>'long', ''), pta.name) AS away_name,
 		       COALESCE(pta.image_path, '') AS away_logo,
-		       COALESCE(sh.goals, 0) AS home_goals,
-		       COALESCE(sa.goals, 0) AS away_goals,
+		       sh.goals AS home_goals,
+		       sa.goals AS away_goals,
 		       pfc.coaches_id AS coach_id,
 		       COALESCE(pc.name, pc.common_name, '') AS coach_name,
 		       COALESCE(pc.image_path, '') AS coach_image
@@ -295,8 +296,6 @@ func fetchTeamChronologicalMatches(ctx context.Context, pool *pgxpool.Pool, team
 		WHERE (fph.participant_id = $1 OR fpa.participant_id = $1)
 		  AND pf.starting_at < NOW()
 		  AND pf.state_id IN (5, 7, 8, 14, 17)
-		  AND sh.goals IS NOT NULL
-		  AND sa.goals IS NOT NULL
 	`
 
 	var args []interface{}
@@ -323,12 +322,13 @@ func fetchTeamChronologicalMatches(ctx context.Context, pool *pgxpool.Pool, team
 	var matches []rawTeamMatchRow
 	for rows.Next() {
 		var m rawTeamMatchRow
+		var homeGoalsPtr, awayGoalsPtr *int
 		if err := rows.Scan(
 			&m.fixtureID, &m.leagueID, &m.seasonID, &m.seasonName,
 			&m.roundID, &m.startingAt,
 			&m.homeID, &m.homeName, &m.homeLogo,
 			&m.awayID, &m.awayName, &m.awayLogo,
-			&m.homeGoals, &m.awayGoals,
+			&homeGoalsPtr, &awayGoalsPtr,
 			&m.coachID, &m.coachName, &m.coachImage,
 		); err != nil {
 			return nil, err
@@ -336,17 +336,29 @@ func fetchTeamChronologicalMatches(ctx context.Context, pool *pgxpool.Pool, team
 
 		m.teamIsHome = (m.homeID == teamID)
 		if m.teamIsHome {
-			m.teamGoals = m.homeGoals
-			m.opponentGoals = m.awayGoals
 			m.opponentID = m.awayID
 			m.opponentName = m.awayName
 			m.opponentLogo = m.awayLogo
 		} else {
-			m.teamGoals = m.awayGoals
-			m.opponentGoals = m.homeGoals
 			m.opponentID = m.homeID
 			m.opponentName = m.homeName
 			m.opponentLogo = m.homeLogo
+		}
+
+		if homeGoalsPtr == nil || awayGoalsPtr == nil {
+			m.scoreMissing = true
+			matches = append(matches, m)
+			continue
+		}
+
+		m.homeGoals = *homeGoalsPtr
+		m.awayGoals = *awayGoalsPtr
+		if m.teamIsHome {
+			m.teamGoals = m.homeGoals
+			m.opponentGoals = m.awayGoals
+		} else {
+			m.teamGoals = m.awayGoals
+			m.opponentGoals = m.homeGoals
 		}
 
 		if m.teamGoals > m.opponentGoals {
@@ -466,6 +478,9 @@ func calculateSingleStreak(
 	var streakMatches []rawTeamMatchRow
 
 	for i := n - 1; i >= 0; i-- {
+		if matches[i].scoreMissing {
+			break
+		}
 		if predicate(matches[i]) {
 			streakLen++
 			streakMatches = append([]rawTeamMatchRow{matches[i]}, streakMatches...)

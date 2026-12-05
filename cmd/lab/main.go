@@ -392,12 +392,17 @@ func handleSettleBets(ctx context.Context, taskData config.TaskData, log *zap.Lo
 	worker := prediction.NewSettlementWorker(predStorage, scoreProvider)
 
 	fmt.Println("\n=== АВТОРАСЧЁТ СТАВОК И ПРОГНОЗОВ (SETTLEMENT) ===")
-	settledCount, err := worker.ProcessPending(ctx)
+	newlySettled, err := worker.ProcessPendingWithResults(ctx)
 	if err != nil {
 		log.Error("settlement worker error", zap.Error(err))
 		fmt.Fprintf(os.Stderr, "❌ Ошибка при расчёте ставок: %v\n", err)
 	} else {
-		fmt.Printf("✅ Успешно рассчитано ставок на данном цикле: %d\n", settledCount)
+		fmt.Printf("✅ Успешно рассчитано ставок на данном цикле: %d\n", len(newlySettled))
+	}
+
+	if pubErr := publisher.PublishSettledPredictions(ctx, pool, predStorage, newlySettled, taskData.GetPublish(), taskData.GetForce(), log); pubErr != nil {
+		log.Error("publish settled predictions error", zap.Error(pubErr))
+		fmt.Fprintf(os.Stderr, "⚠️ Не удалось опубликовать итоги прогнозов в Telegram: %v\n", pubErr)
 	}
 
 	report, err := predStorage.GetPerformanceReport(ctx)

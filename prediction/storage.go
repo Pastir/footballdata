@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v4"
 	"github.com/jackc/pgx/v4/pgxpool"
@@ -361,4 +362,41 @@ ORDER BY settled_at ASC`
 
 	report := CalculatePerformance(settled)
 	return &report, nil
+}
+
+// ListRecentSettledPredictions возвращает рассчитанные прогнозы со всеми их исходами,
+// закрытые начиная с указанного момента времени (для надёжной доотправки итогов в Telegram).
+func (s *PGStorage) ListRecentSettledPredictions(ctx context.Context, since time.Time) ([]Prediction, error) {
+	const query = `
+SELECT id FROM predictions
+WHERE status IN ('won', 'lost', 'refund')
+  AND settled_at IS NOT NULL
+  AND settled_at >= $1
+ORDER BY settled_at ASC`
+
+	rows, err := s.pool.Query(ctx, query, since)
+	if err != nil {
+		return nil, fmt.Errorf("list recent settled predictions: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan settled prediction id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+
+	var result []Prediction
+	for _, id := range ids {
+		p, err := s.GetPredictionByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, *p)
+	}
+
+	return result, nil
 }

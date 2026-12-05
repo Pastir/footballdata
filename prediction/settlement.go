@@ -182,12 +182,8 @@ func EvaluatePrediction(p *Prediction) (BetStatus, float64) {
 		}
 	}
 
-	// Если хотя бы одно событие ещё не рассчитано и нет явного проигрыша экспресса
+	// Ожидаем расчёта всех матчей в купоне, чтобы в итоговом отчёте были зафиксированы финальные счета каждого события
 	if hasPending {
-		// Для экспресса: если хоть одно событие уже проиграло, весь экспресс проигран
-		if p.BetType == BetTypeAccumulator && hasLost {
-			return StatusLost, -roundUnits(stake)
-		}
 		return StatusPending, 0.0
 	}
 

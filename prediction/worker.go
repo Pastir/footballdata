@@ -28,12 +28,19 @@ func NewSettlementWorker(storage Storage, scoreProvider FixtureScoreProvider) *S
 // ProcessPending проверяет все незавершённые прогнозы и рассчитывает завершённые события.
 // Возвращает количество успешно рассчитанных прогнозов.
 func (w *SettlementWorker) ProcessPending(ctx context.Context) (int, error) {
+	settled, err := w.ProcessPendingWithResults(ctx)
+	return len(settled), err
+}
+
+// ProcessPendingWithResults проверяет все незавершённые прогнозы, рассчитывает завершённые события
+// и возвращает список прогнозов, которые перешли в финальный статус на данном цикле.
+func (w *SettlementWorker) ProcessPendingWithResults(ctx context.Context) ([]Prediction, error) {
 	pendingList, err := w.storage.ListPendingPredictions(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("list pending: %w", err)
+		return nil, fmt.Errorf("list pending: %w", err)
 	}
 
-	settledCount := 0
+	var newlySettled []Prediction
 
 	for _, pred := range pendingList {
 		predUpdated := false
@@ -55,7 +62,7 @@ func (w *SettlementWorker) ProcessPending(ctx context.Context) (int, error) {
 			}
 
 			if err = w.storage.SettleItem(ctx, item.ID, status, ftScore, htScore, details); err != nil {
-				return settledCount, fmt.Errorf("settle item %d: %w", item.ID, err)
+				return newlySettled, fmt.Errorf("settle item %d: %w", item.ID, err)
 			}
 
 			item.SettlementStatus = status
@@ -65,16 +72,27 @@ func (w *SettlementWorker) ProcessPending(ctx context.Context) (int, error) {
 			predUpdated = true
 		}
 
-		if predUpdated {
+		// Даже если все исходы были рассчитаны ранее, проверяем переход карточки в финальный статус
+		allItemsSettled := len(pred.Items) > 0
+		for _, item := range pred.Items {
+			if item.SettlementStatus == StatusPending {
+				allItemsSettled = false
+				break
+			}
+		}
+
+		if predUpdated || allItemsSettled {
 			finalStatus, profit := EvaluatePrediction(&pred)
 			if finalStatus != StatusPending {
 				if err = w.storage.SettlePrediction(ctx, pred.ID, finalStatus, profit); err != nil {
-					return settledCount, fmt.Errorf("settle prediction %d: %w", pred.ID, err)
+					return newlySettled, fmt.Errorf("settle prediction %d: %w", pred.ID, err)
 				}
-				settledCount++
+				pred.Status = finalStatus
+				pred.ProfitUnits = profit
+				newlySettled = append(newlySettled, pred)
 			}
 		}
 	}
 
-	return settledCount, nil
+	return newlySettled, nil
 }

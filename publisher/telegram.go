@@ -108,6 +108,12 @@ type LinkPreviewOptions struct {
 	ShowAboveText    bool   `json:"show_above_text,omitempty"`
 }
 
+// ReplyParameters описывает параметры ответа на исходное сообщение в канале (Bot API 7.0+).
+type ReplyParameters struct {
+	MessageID                int64 `json:"message_id"`
+	AllowSendingWithoutReply bool  `json:"allow_sending_without_reply,omitempty"`
+}
+
 // tgMessageResult содержит идентификатор созданного сообщения в Telegram.
 type tgMessageResult struct {
 	MessageID int64 `json:"message_id"`
@@ -164,6 +170,17 @@ func SendTextMessageWithKeyboardAndPreview(
 	keyboard *InlineKeyboardMarkup,
 	preview *LinkPreviewOptions,
 ) (int64, error) {
+	return SendTextMessageWithReply(ctx, botToken, channelID, text, keyboard, preview, 0)
+}
+
+// SendTextMessageWithReply публикует текстовое HTML-сообщение с опциональной привязкой (reply) к исходному сообщению.
+func SendTextMessageWithReply(
+	ctx context.Context,
+	botToken, channelID, text string,
+	keyboard *InlineKeyboardMarkup,
+	preview *LinkPreviewOptions,
+	replyToMessageID int64,
+) (int64, error) {
 	reqBody := map[string]interface{}{
 		"chat_id":    channelID,
 		"text":       text,
@@ -174,6 +191,12 @@ func SendTextMessageWithKeyboardAndPreview(
 	}
 	if preview != nil {
 		reqBody["link_preview_options"] = preview
+	}
+	if replyToMessageID > 0 {
+		reqBody["reply_parameters"] = ReplyParameters{
+			MessageID:                replyToMessageID,
+			AllowSendingWithoutReply: true,
+		}
 	}
 
 	jsonBytes, err := json.Marshal(reqBody)
@@ -220,12 +243,29 @@ func SendRichMessage(
 	richMessage RichMessagePayload,
 	keyboard *InlineKeyboardMarkup,
 ) (int64, error) {
+	return SendRichMessageWithReply(ctx, botToken, channelID, richMessage, keyboard, 0)
+}
+
+// SendRichMessageWithReply публикует Rich Message с опциональным ответом (reply_parameters) на исходное сообщение.
+func SendRichMessageWithReply(
+	ctx context.Context,
+	botToken, channelID string,
+	richMessage RichMessagePayload,
+	keyboard *InlineKeyboardMarkup,
+	replyToMessageID int64,
+) (int64, error) {
 	reqBody := map[string]interface{}{
 		"chat_id":      channelID,
 		"rich_message": richMessage,
 	}
 	if keyboard != nil {
 		reqBody["reply_markup"] = keyboard
+	}
+	if replyToMessageID > 0 {
+		reqBody["reply_parameters"] = ReplyParameters{
+			MessageID:                replyToMessageID,
+			AllowSendingWithoutReply: true,
+		}
 	}
 
 	jsonBytes, err := json.Marshal(reqBody)

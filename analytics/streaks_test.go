@@ -211,6 +211,84 @@ func TestCalculateSingleStreak(t *testing.T) {
 			t.Errorf("expected scoring streak length 3, got %d", rec.Length)
 		}
 	})
+
+	t.Run("Missing score stops streak instead of bridging across gap", func(t *testing.T) {
+		gappedMatches := []rawTeamMatchRow{
+			{
+				fixtureID:     201,
+				leagueID:      564,
+				seasonID:      2025,
+				startingAt:    now.AddDate(0, -8, 0),
+				homeID:        83,
+				homeName:      "Барселона",
+				awayID:        90,
+				awayName:      "Хетафе",
+				teamIsHome:    true,
+				teamGoals:     3,
+				opponentGoals: 0,
+				result:        "W",
+			},
+			{
+				fixtureID:    202,
+				leagueID:     564,
+				seasonID:     2025,
+				startingAt:   now.AddDate(0, -6, 0),
+				homeID:       91,
+				homeName:     "Реал Сосьедад",
+				awayID:       83,
+				awayName:     "Барселона",
+				teamIsHome:   false,
+				scoreMissing: true, // завершённый матч без загруженного счёта
+			},
+			{
+				fixtureID:     203,
+				leagueID:      564,
+				seasonID:      2026,
+				startingAt:    now.AddDate(0, 0, -7),
+				homeID:        83,
+				homeName:      "Барселона",
+				awayID:        92,
+				awayName:      "Осасуна",
+				teamIsHome:    true,
+				teamGoals:     2,
+				opponentGoals: 1,
+				result:        "W",
+			},
+			{
+				fixtureID:     204,
+				leagueID:      564,
+				seasonID:      2026,
+				startingAt:    now,
+				homeID:        93,
+				homeName:      "Бетис",
+				awayID:        83,
+				awayName:      "Барселона",
+				teamIsHome:    false,
+				teamGoals:     4,
+				opponentGoals: 0,
+				result:        "W",
+			},
+		}
+
+		rec := calculateSingleStreak(
+			gappedMatches,
+			83, "Барселона", "logo.png",
+			StreakTypeTeamScoring, StreakScopeLeague,
+			typesMap, scopesMap,
+			func(m rawTeamMatchRow) bool {
+				return m.teamGoals > 0
+			},
+		)
+		if rec == nil {
+			t.Fatalf("expected scoring streak of 2, got nil")
+		}
+		if rec.Length != 2 {
+			t.Errorf("expected streak to stop at missing-score match (length 2), got %d", rec.Length)
+		}
+		if *rec.StartFixtureID != 203 {
+			t.Errorf("expected start fixture 203, got %d", *rec.StartFixtureID)
+		}
+	})
 }
 
 func TestDetectTeamStreaksFromMatches(t *testing.T) {
