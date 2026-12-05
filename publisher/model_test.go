@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Pastir/footballdata/analytics"
 	"github.com/Pastir/footballdata/publisher"
 )
 
@@ -78,5 +79,73 @@ func TestPublication_CreationDefaults(t *testing.T) {
 	}
 	if pub.ChannelID != -1001234567890 {
 		t.Errorf("unexpected channel ID: %d", pub.ChannelID)
+	}
+}
+
+func TestSelectBestStreakCandidate_MultiLeagueAndContinuation(t *testing.T) {
+	now := time.Now()
+	f1 := int64(1001)
+	f2 := int64(1055)
+	fSerieA := int64(2001)
+
+	// 1. Случай: команда 10 уже выходила на матче f1 (новых матчей нет) -> должна быть пропущена
+	candidatesSameMatch := []analytics.StreakRecord{
+		{
+			LeagueID:      8,
+			EntityID:      10,
+			EntityName:    "Арсенал",
+			StreakType:    analytics.StreakTypeTeamWin,
+			Scope:         analytics.StreakScopeLeague,
+			Length:        6,
+			EndFixtureID:  &f1,
+			EndDate:       now,
+			InterestScore: 30.0,
+		},
+	}
+	history := []publisher.PublishedFactHistoryItem{
+		{LeagueID: 8, EntityID: 10, StreakType: analytics.StreakTypeTeamWin, Length: 6, EndFixtureID: f1},
+	}
+	if _, ok := publisher.SelectBestStreakCandidate(candidatesSameMatch, history, true); ok {
+		t.Fatalf("expected already-published same EndFixtureID streak to be skipped")
+	}
+
+	// 2. Случай: Арсенал продлил серию с 6 до 7 побед (новый матч f2), НО в Серии А есть свежая серия Наполи (6 побед)
+	// -> вперёд должна пройти свежая серия Наполи!
+	candidatesWithFresh := []analytics.StreakRecord{
+		{
+			LeagueID:      8,
+			EntityID:      10,
+			EntityName:    "Арсенал",
+			StreakType:    analytics.StreakTypeTeamWin,
+			Scope:         analytics.StreakScopeLeague,
+			Length:        7,
+			EndFixtureID:  &f2,
+			EndDate:       now,
+			InterestScore: 25.2,
+		},
+		{
+			LeagueID:      384,
+			EntityID:      50,
+			EntityName:    "Наполи",
+			StreakType:    analytics.StreakTypeTeamWin,
+			Scope:         analytics.StreakScopeLeague,
+			Length:        6,
+			EndFixtureID:  &fSerieA,
+			EndDate:       now,
+			InterestScore: 21.6,
+		},
+	}
+	best, ok := publisher.SelectBestStreakCandidate(candidatesWithFresh, history, true)
+	if !ok || best.EntityID != 50 {
+		t.Fatalf("expected fresh Serie A streak (entity 50) to beat continuation, got %+v", best)
+	}
+
+	// 3. Случай: свежая серия Наполи тоже уже вышла -> теперь продолжение серии Арсенала (7 побед, f2) выходит в эфир!
+	historyBoth := append(history, publisher.PublishedFactHistoryItem{
+		LeagueID: 384, EntityID: 50, StreakType: analytics.StreakTypeTeamWin, Length: 6, EndFixtureID: fSerieA,
+	})
+	bestCont, ok := publisher.SelectBestStreakCandidate(candidatesWithFresh, historyBoth, true)
+	if !ok || bestCont.EntityID != 10 || bestCont.Length != 7 {
+		t.Fatalf("expected extended 7-win streak (entity 10) to be selected when no fresh streak remains, got %+v", bestCont)
 	}
 }

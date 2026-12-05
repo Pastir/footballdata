@@ -1537,45 +1537,231 @@ func dispatchRecalculateStreaks(ctx context.Context, taskData config.TaskData, l
 	return nil
 }
 
-// dispatchFacts формирует карточку топ-серии (1200x1200px) и готовит публикацию в Telegram.
+// PublishedFactHistoryItem хранит метаданные ранее опубликованной карточки серии для дедупликации и ротации.
+type PublishedFactHistoryItem struct {
+	LeagueID     int
+	EntityID     int64
+	StreakType   string
+	Length       int
+	EndFixtureID int64
+}
+
+// IsPublishableStreak проверяет, достаточно ли значима серия для отдельного поста в канале.
+func IsPublishableStreak(rec analytics.StreakRecord) bool {
+	// В чемпионате (scope = league) серии наиболее показательны; отсекаем слишком старые серии (> 14 дней без матчей)
+	if !rec.EndDate.IsZero() && time.Since(rec.EndDate) > 14*24*time.Hour {
+		return false
+	}
+	switch rec.StreakType {
+	case analytics.StreakTypeTeamWin, analytics.StreakTypeCoachWin:
+		return rec.Length >= 5
+	case analytics.StreakTypeTeamUnbeaten, analytics.StreakTypeCoachUnbeaten:
+		return rec.Length >= 8
+	case analytics.StreakTypeTeamCleanSheet:
+		return rec.Length >= 4
+	case analytics.StreakTypeTeamScoring:
+		return rec.Length >= 9
+	case analytics.StreakTypeTeamNoWin:
+		return rec.Length >= 7
+	default:
+		return rec.Length >= 6
+	}
+}
+
+// SelectBestStreakCandidate выбирает лучшую живую серию из всех активных лиг:
+// 1) Полностью исключает команды, чей последний матч серии (EndFixtureID) уже выходил в карточке (нет новых матчей);
+// 2) Отдаёт приоритет свежим (ранее не публиковавшимся) сериям и чередованию лиг;
+// 3) Если серия продолжается в новом туре (например, выросла с 6 до 7 побед), она публикуется тогда,
+//    когда нет более интересной новой серии.
+func SelectBestStreakCandidate(
+	candidates []analytics.StreakRecord,
+	history []PublishedFactHistoryItem,
+	requireQualityThreshold bool,
+) (*analytics.StreakRecord, bool) {
+	lastPublishedLeague := 0
+	if len(history) > 0 {
+		lastPublishedLeague = history[0].LeagueID
+	}
+
+	var bestRec *analytics.StreakRecord
+	bestEffectiveScore := -1e9
+
+	// Избегаем выбора двух разных скоупов одной и той же команды в рамках одного прохода (предпочитаем scope = "league")
+	seenEntityInPass := make(map[int64]bool)
+
+	for i := range candidates {
+		rec := candidates[i]
+		if requireQualityThreshold && !IsPublishableStreak(rec) {
+			continue
+		}
+
+		endFixID := int64(0)
+		if rec.EndFixtureID != nil {
+			endFixID = *rec.EndFixtureID
+		}
+
+		// 1. Если мы уже выпускали карточку по этой команде на ЭТОМ ЖЕ последнем матче (новых игр не было) — пропускаем!
+		alreadySameMatch := false
+		wasContinuation := false
+		for _, h := range history {
+			if h.EntityID == rec.EntityID && endFixID > 0 && h.EndFixtureID == endFixID {
+				alreadySameMatch = true
+				break
+			}
+			if h.EntityID == rec.EntityID && h.StreakType == rec.StreakType && rec.Length > h.Length {
+				wasContinuation = true
+			}
+		}
+		if alreadySameMatch {
+			continue
+		}
+
+		if seenEntityInPass[rec.EntityID] && rec.Scope != analytics.StreakScopeLeague {
+			continue
+		}
+		if rec.Scope == analytics.StreakScopeLeague {
+			seenEntityInPass[rec.EntityID] = true
+		}
+
+		effScore := rec.InterestScore
+		if effScore <= 0 {
+			effScore = float64(rec.Length) * 2.0
+		}
+
+		// Приоритет основному скоупу чемпионата ("league") перед частными домашними/выездными сериями
+		if rec.Scope == analytics.StreakScopeLeague {
+			effScore += 6.0
+		}
+
+		// Ротация лиг: небольшой бонус лигам, которые не выходили в самом последнем посте
+		if lastPublishedLeague > 0 && rec.LeagueID != lastPublishedLeague {
+			effScore += 5.0
+		}
+
+		// Если эту серию уже публиковали на меньшей длине (например, 6 побед -> 7 побед),
+		// понижаем приоритет, чтобы вперёд прошли новые яркие серии других команд/лиг,
+		// но если новых серий интереснее нет — продолжение серии выходит в эфир!
+		if wasContinuation && rec.Length%5 != 0 {
+			effScore -= 25.0
+		}
+
+		if bestRec == nil || effScore > bestEffectiveScore {
+			cp := rec
+			bestRec = &cp
+			bestEffectiveScore = effScore
+		}
+	}
+
+	if bestRec == nil {
+		return nil, false
+	}
+	return bestRec, true
+}
+
+func loadRecentPublishedFactsHistory(ctx context.Context, pool *pgxpool.Pool, channelID int64) []PublishedFactHistoryItem {
+	if pool == nil || channelID == 0 {
+		return nil
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT COALESCE(league_id, 0),
+		       COALESCE(fixture_id, 0),
+		       COALESCE(metadata, '{}'::jsonb)
+		FROM telegram_publications
+		WHERE channel_id = $1
+		  AND publication_type = 'facts'
+		  AND status = 'published'
+		  AND created_at >= NOW() - INTERVAL '45 days'
+		ORDER BY created_at DESC
+		LIMIT 60
+	`, channelID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var history []PublishedFactHistoryItem
+	for rows.Next() {
+		var lID, fixID int
+		var metaRaw []byte
+		if sErr := rows.Scan(&lID, &fixID, &metaRaw); sErr != nil {
+			continue
+		}
+		var meta struct {
+			EntityID     int64  `json:"entity_id"`
+			StreakType   string `json:"streak_type"`
+			Length       int    `json:"length"`
+			EndFixtureID int64  `json:"end_fixture_id"`
+		}
+		_ = json.Unmarshal(metaRaw, &meta)
+		if meta.EndFixtureID == 0 && fixID > 0 {
+			meta.EndFixtureID = int64(fixID)
+		}
+		if meta.EntityID > 0 {
+			history = append(history, PublishedFactHistoryItem{
+				LeagueID:     lID,
+				EntityID:     meta.EntityID,
+				StreakType:   meta.StreakType,
+				Length:       meta.Length,
+				EndFixtureID: meta.EndFixtureID,
+			})
+		}
+	}
+	return history
+}
+
+// dispatchFacts всегда актуализирует расчёт серий по всем активным лигам (active = true),
+// выбирает лучшую неопубликованную живую серию (или продолжение серии, если новых нет) и публикует карточку 1200x1200px.
 func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
 	pool := db.DBx.PGxPool
 	if pool == nil {
 		return fmt.Errorf("database pool is not initialized")
 	}
 
+	// Не хардкодим LeagueID = 8: при LeagueID == 0 аналитика автоматически охватывает ВСЕ активные лиги (pl.active = true)!
 	filter := buildStreaksFilterFromTaskData(taskData)
-	if filter.LeagueID == 0 {
-		filter.LeagueID = 8 // Default: Premier League
+
+	// 1. Всегда пересчитываем активные серии перед выбором карточки, чтобы исключить устаревший кэш после мидвиков/пятниц
+	log.Info("recalculating fresh streaks before fact selection",
+		zap.Int("league_id", filter.LeagueID),
+		zap.Int64("team_id", filter.TeamID),
+	)
+	if _, cErr := analytics.ComputeAndSaveTeamStreaks(ctx, pool, filter); cErr != nil {
+		return fmt.Errorf("ComputeAndSaveTeamStreaks in dispatchFacts: %w", cErr)
 	}
 
-	// 1. Загрузка лучших активных серий
-	streaks, err := analytics.GetTopActiveStreaks(ctx, pool, filter, 5)
+	// 2. Загружаем пул активных серий по всем подходящим лигам
+	streaks, err := analytics.GetTopActiveStreaks(ctx, pool, filter, 80)
 	if err != nil {
 		return fmt.Errorf("GetTopActiveStreaks: %w", err)
 	}
 
-	// Если в БД ещё нет рассчитанных серий, автоматически рассчитываем их
 	if len(streaks) == 0 {
-		log.Info("no active streaks in database, automatically computing...", zap.Int("league_id", filter.LeagueID))
-		if _, cErr := analytics.ComputeAndSaveTeamStreaks(ctx, pool, filter); cErr != nil {
-			return fmt.Errorf("automatic ComputeAndSaveTeamStreaks failed: %w", cErr)
-		}
-		streaks, err = analytics.GetTopActiveStreaks(ctx, pool, filter, 5)
-		if err != nil {
-			return fmt.Errorf("GetTopActiveStreaks after recalculate: %w", err)
-		}
-	}
-
-	if len(streaks) == 0 {
-		fmt.Printf("ℹ️ Для выбранных параметров (лига: %d, команда: %d) активных серий длиной >= %d не найдено.\n",
-			filter.LeagueID, filter.TeamID, filter.MinLength)
+		fmt.Printf("ℹ️ Активных серий для выбранных параметров (лига: %d, команда: %d) не найдено.\n",
+			filter.LeagueID, filter.TeamID)
 		return nil
 	}
 
-	topStreak := streaks[0]
+	var channelID int64
+	if config.Config.TG != nil {
+		channelID, _ = strconv.ParseInt(config.Config.TG.ChannelID, 10, 64)
+	}
+
+	var history []PublishedFactHistoryItem
+	if !taskData.GetForce() {
+		history = loadRecentPublishedFactsHistory(ctx, pool, channelID)
+	}
+
+	requireThreshold := (filter.TeamID == 0 && !taskData.GetForce())
+	selected, ok := SelectBestStreakCandidate(streaks, history, requireThreshold)
+	if !ok || selected == nil {
+		fmt.Println("ℹ️ На сегодня нет новых значимых серий для публикации (все актуальные топ-серии уже выходили и ждут новых матчей).")
+		return nil
+	}
+
+	topStreak := *selected
 	log.Info("selected top streak for publication",
 		zap.Int64("streak_id", topStreak.ID),
+		zap.Int("league_id", topStreak.LeagueID),
 		zap.String("entity", topStreak.EntityName),
 		zap.String("type", topStreak.StreakType),
 		zap.Int("length", topStreak.Length),
@@ -1640,20 +1826,8 @@ func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logge
 		return fmt.Errorf("telegram configuration missing (BotToken or ChannelID is empty)")
 	}
 
-	channelID, _ := strconv.ParseInt(tg.ChannelID, 10, 64)
+	channelID, _ = strconv.ParseInt(tg.ChannelID, 10, 64)
 	storage := getStorage(ctx)
-
-	if storage != nil && !taskData.GetForce() {
-		already, err := storage.IsAlreadyPublished(ctx, channelID, PubTypeFacts, topStreak.LeagueID, int(topStreak.EntityID))
-		if err == nil && already {
-			log.Info("fact card already published, skipping duplicate publication (use -force to override)",
-				zap.Int("league_id", topStreak.LeagueID),
-				zap.Int64("entity_id", topStreak.EntityID),
-			)
-			fmt.Printf("ℹ️ Серия команды %s уже была опубликована. Для повторной отправки укажите флаг -force\n", topStreak.EntityName)
-			return nil
-		}
-	}
 
 	seasonID := 0
 	if topStreak.EndSeasonID != nil {
@@ -1682,18 +1856,36 @@ func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logge
 	)
 	fmt.Printf("✅ Карточка факта и серии опубликована в Telegram (%s)! Message ID: %d\n", tg.ChannelID, msgID)
 
-	// Сохранение в БД
+	// Сохранение в БД с фиксацией EndFixtureID и метаданных серии (для точной дедупликации и отслеживания продолжений 6 -> 7)
 	if storage != nil {
+		var endFixInt *int
+		var endFixInt64 int64
+		if topStreak.EndFixtureID != nil && *topStreak.EndFixtureID > 0 {
+			endFixInt64 = *topStreak.EndFixtureID
+			f := int(endFixInt64)
+			endFixInt = &f
+		}
+		metaBytes, _ := json.Marshal(map[string]interface{}{
+			"entity_id":      topStreak.EntityID,
+			"entity_name":    topStreak.EntityName,
+			"streak_type":    topStreak.StreakType,
+			"scope":          topStreak.Scope,
+			"length":         topStreak.Length,
+			"end_fixture_id": endFixInt64,
+		})
 		pub := &Publication{
 			ChannelID:       channelID,
 			MessageID:       &msgID,
 			PublicationType: PubTypeFacts,
 			LeagueID:        &topStreak.LeagueID,
 			SeasonID:        &seasonID,
+			RoundID:         topStreak.EndRoundID,
+			FixtureID:       endFixInt,
 			Title:           fmt.Sprintf("%s — Серия %d матчей (%s)", topStreak.EntityName, topStreak.Length, topStreak.StreakTypeName),
 			TextContent:     postText,
 			MediaURL:        outputPath,
 			MediaType:       MediaTypePhoto,
+			Metadata:        metaBytes,
 			Status:          StatusPublished,
 		}
 		if _, saveErr := storage.Create(ctx, pub); saveErr != nil {

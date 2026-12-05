@@ -294,6 +294,7 @@ func fetchTeamChronologicalMatches(ctx context.Context, pool *pgxpool.Pool, team
 		LEFT JOIN provider_coachs pc ON pc.id = pfc.coaches_id
 		WHERE (fph.participant_id = $1 OR fpa.participant_id = $1)
 		  AND pf.starting_at < NOW()
+		  AND pf.state_id IN (5, 7, 8, 14, 17)
 		  AND sh.goals IS NOT NULL
 		  AND sa.goals IS NOT NULL
 	`
@@ -840,6 +841,11 @@ func GetTopActiveStreaks(ctx context.Context, pool *pgxpool.Pool, filter Streaks
 
 		_ = json.Unmarshal(historyJSON, &rec.FixturesHistory)
 		_ = json.Unmarshal(metricsJSON, &rec.Metrics)
+		if rec.Metrics != nil {
+			if sc, ok := rec.Metrics["interest_score"].(float64); ok {
+				rec.InterestScore = sc
+			}
+		}
 		records = append(records, rec)
 	}
 
