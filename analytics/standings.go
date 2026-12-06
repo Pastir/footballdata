@@ -8,9 +8,145 @@ import (
 	"github.com/jackc/pgx/v4/pgxpool"
 )
 
-// GetCurrentStandings возвращает полную турнирную таблицу тура со всей статистикой (W/D/L/GF/GA/GD),
-// формой последних 5 матчей, динамикой (trend) и правилами зон в рамках единого SQL-запроса.
+// GetCurrentStandings возвращает полную турнирную таблицу со всей статистикой (W/D/L/GF/GA/GD),
+// формой последних 5 матчей, динамикой позиций (trend) и правилами зон.
+// Для актуального/будущего тура текущего сезона читает эталонную витрину provider_season_standings
+// (синхронизируемую по сезону и в live-режиме); для архивных туров читает потуровый срез provider_standings.
 func GetCurrentStandings(ctx context.Context, pool *pgxpool.Pool, info *LeagueSeasonInfo) ([]Standing, error) {
+	if info == nil {
+		return nil, fmt.Errorf("GetCurrentStandings: info is nil")
+	}
+
+	locale := "ru"
+	if info.Locale != "" {
+		locale = info.Locale
+	}
+
+	if !info.ArchiveSnapshot {
+		rows, err := getSeasonCurrentStandings(ctx, pool, info, locale)
+		if err == nil && len(rows) > 0 {
+			return rows, nil
+		}
+	}
+
+	return getRoundSnapshotStandings(ctx, pool, info, locale)
+}
+
+func getSeasonCurrentStandings(ctx context.Context, pool *pgxpool.Pool, info *LeagueSeasonInfo, locale string) ([]Standing, error) {
+	const query = `
+WITH neighbor AS (
+    SELECT
+        COALESCE(nr.last_round_id, 0) AS last_round_id,
+        COALESCE(nr.prev_round_id, 0) AS prev_round_id
+    FROM (SELECT 1) dummy
+    LEFT JOIN LATERAL get_neighbor_rounds($1) nr ON true
+),
+played_bounds AS (
+    SELECT
+        nb.last_round_id,
+        nb.prev_round_id,
+        COALESCE((SELECT MAX(pss_m.played) FROM provider_season_standings pss_m WHERE pss_m.season_id = $1), 0) AS cur_max_played,
+        COALESCE((
+            SELECT MAX(psd.value::int)
+            FROM provider_standings ps_last
+            JOIN provider_standings_details psd ON psd.standing_id = ps_last.id AND psd.type_id = 129
+            WHERE ps_last.season_id = $1 AND ps_last.round_id = nb.last_round_id
+        ), 0) AS last_max_played
+    FROM neighbor nb
+),
+trend_baseline AS (
+    SELECT
+        CASE
+            WHEN pb.last_round_id > 0 AND pb.cur_max_played > pb.last_max_played
+                THEN pb.last_round_id
+            ELSE COALESCE(NULLIF($2::int, 0), pb.prev_round_id)
+        END AS baseline_round_id
+    FROM played_bounds pb
+),
+form AS (
+    SELECT f.participant_id, f.form
+    FROM get_form_5last_rounds($1, (CURRENT_DATE + INTERVAL '2 days')::date) AS f
+)
+SELECT COALESCE(NULLIF(pss.provider_id, 0), (pss.season_id::bigint * 1000000 + pss.participant_id::bigint)) AS id,
+       pss.position,
+       COALESCE(ps_prev.position - pss.position, 0) AS trend,
+       pss.participant_id,
+       COALESCE(
+           NULLIF(pt.locale->$3->>'short', ''),
+           NULLIF(pt.locale->$3->>'long', ''),
+           pt.name
+       ) AS name,
+       COALESCE(pt.image_path, '') AS image_path,
+       COALESCE(rule_match.rule_id, pss.standing_rule_id, 0) AS standing_rule_id,
+       COALESCE(psr.name, '') AS standings_position_rules_name,
+       COALESCE(psr.developer_name, '') AS standings_position_rules_dev_name,
+       COALESCE(form.form, '') AS form,
+       pss.played,
+       pss.wins,
+       pss.draws,
+       pss.lost,
+       pss.scored,
+       pss.conceded,
+       pss.goal_difference,
+       pss.points
+FROM provider_season_standings pss
+JOIN provider_teams pt ON pt.id = pss.participant_id
+CROSS JOIN trend_baseline tb
+LEFT JOIN form ON form.participant_id = pss.participant_id
+LEFT JOIN provider_standings ps_prev
+       ON ps_prev.participant_id = pss.participant_id
+      AND ps_prev.season_id = pss.season_id
+      AND ps_prev.round_id = tb.baseline_round_id
+LEFT JOIN LATERAL (
+    SELECT pspr.id AS rule_id, pspr.type_id
+    FROM provider_standings_position_rules pspr
+    WHERE (
+        pss.source = 'season' AND pspr.id = pss.standing_rule_id
+    ) OR (
+        pspr.model_type = 'stage'
+        AND pspr.model_id = pss.stage_id
+        AND pspr.position = pss.position
+    ) OR (
+        pspr.id = pss.standing_rule_id
+    )
+    ORDER BY
+        CASE
+            WHEN pss.source = 'season' AND pspr.id = pss.standing_rule_id THEN 1
+            WHEN pspr.model_type = 'stage' AND pspr.model_id = pss.stage_id AND pspr.position = pss.position THEN 2
+            ELSE 3
+        END ASC
+    LIMIT 1
+) rule_match ON TRUE
+LEFT JOIN provider_types psr ON (psr.id = rule_match.type_id AND psr.model_type = 'standing_rule')
+WHERE pss.season_id = $1
+ORDER BY pss.position ASC;`
+
+	rows, err := pool.Query(ctx, query, info.SeasonID, info.PrevRoundID, locale)
+	if err != nil {
+		return nil, fmt.Errorf("getSeasonCurrentStandings query: %w", err)
+	}
+	defer rows.Close()
+
+	var result []Standing
+	for rows.Next() {
+		var r Standing
+		if err = rows.Scan(
+			&r.ID, &r.Position, &r.Trend, &r.TeamID, &r.TeamName,
+			&r.TeamLogoURL, &r.StandingRuleID, &r.Rule, &r.RuleDevName,
+			&r.Form, &r.Played, &r.Won, &r.Drawn, &r.Lost,
+			&r.GF, &r.GA, &r.GD, &r.Points,
+		); err != nil {
+			return nil, fmt.Errorf("getSeasonCurrentStandings scan: %w", err)
+		}
+		result = append(result, r)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("getSeasonCurrentStandings rows: %w", err)
+	}
+	return result, nil
+}
+
+func getRoundSnapshotStandings(ctx context.Context, pool *pgxpool.Pool, info *LeagueSeasonInfo, locale string) ([]Standing, error) {
 	query := `WITH next_round AS (
     SELECT *
     FROM get_neighbor_rounds($1)
@@ -118,11 +254,6 @@ WHERE ps.league_id = form.league_id
   AND ps.season_id = form.season_id
   AND ps.round_id = form.target_round_id
 ORDER BY ps.position;`
-
-	locale := "ru"
-	if info != nil && info.Locale != "" {
-		locale = info.Locale
-	}
 
 	rows, err := pool.Query(ctx, query,
 		info.SeasonID,

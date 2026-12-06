@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/Pastir/footballdata/db"
 	"github.com/Pastir/footballdata/logs"
 	"github.com/davecgh/go-spew/spew"
+	"github.com/jackc/pgx/v4"
 	"github.com/valyala/fastjson"
 )
 
@@ -62,135 +64,234 @@ func UpsertStandings(d *fastjson.Value, taskData config.TaskData) {
 	UpsertStandingsPositionRules(d)
 }
 
-// UpsertStandingsLive обрабатывает живую таблицу из эндпоинта /v3/football/standings/live/leagues/{leagueID},
-// привязывая позиции, очки и детали к активному туру (round_id) без перезаписи первичного ключа id прошлых туров.
+// UpsertStandingsSeasons сохраняет актуальную таблицу сезона из /v3/football/standings/seasons/{seasonID}
+// в витрину provider_season_standings без затрагивания потурового архива provider_standings.
+func UpsertStandingsSeasons(d *fastjson.Value, taskData config.TaskData) {
+	upsertSeasonStandingsSource(d, "season", "upsertStandingsSeasons")
+}
+
+// UpsertStandingsLive обновляет живую таблицу из /v3/football/standings/live/leagues/{leagueID}
+// напрямую в витрине provider_season_standings (ключ season_id + participant_id),
+// сохраняя потуровый архив provider_standings нетронутым.
 func UpsertStandingsLive(d *fastjson.Value, taskData config.TaskData) {
+	upsertSeasonStandingsSource(d, "live", "upsertStandingsLive")
+}
+
+type seasonStandingRow struct {
+	seasonID       int
+	participantID  int
+	providerID     int64
+	sportID        int
+	leagueID       int
+	stageID        int64
+	groupID        *int
+	roundID        *int
+	position       int
+	result         string
+	points         int
+	played         int
+	wins           int
+	draws          int
+	lost           int
+	scored         int
+	conceded       int
+	goalDifference int
+	standingRuleID *int
+	detailsJSON    []byte
+}
+
+func parseSeasonStandingRows(d *fastjson.Value) []seasonStandingRow {
+	if d == nil {
+		return nil
+	}
 	data := d.GetArray("data")
 	if len(data) == 0 {
-		return
+		return nil
 	}
 
-	seasonID := data[0].GetInt("season_id")
-	targetRoundID := taskData.GetRoundId()
-	if targetRoundID <= 0 && seasonID > 0 {
-		roundQuery := `
-			SELECT COALESCE(
-				(SELECT pf.round_id
-				 FROM provider_fixtures pf
-				 WHERE pf.season_id = $1
-				   AND pf.round_id IS NOT NULL
-				   AND pf.starting_at BETWEEN ((NOW() AT TIME ZONE 'UTC') - INTERVAL '12 hours')
-				                          AND ((NOW() AT TIME ZONE 'UTC') + INTERVAL '12 hours')
-				 ORDER BY pf.starting_at DESC
-				 LIMIT 1),
-				(SELECT pr.id
-				 FROM provider_rounds pr
-				 WHERE pr.season_id = $1
-				   AND pr.starting_at <= (NOW() AT TIME ZONE 'UTC')::date + INTERVAL '1 day'
-				 ORDER BY pr.starting_at DESC
-				 LIMIT 1),
-				0
-			)`
-		_ = db.DBx.PGxPool.QueryRow(context.Background(), roundQuery, seasonID).Scan(&targetRoundID)
-	}
-	if targetRoundID <= 0 {
-		targetRoundID = data[0].GetInt("round_id")
-	}
+	byKey := make(map[[2]int]seasonStandingRow, len(data))
+	var keysOrder [][2]int
 
-	query := `INSERT INTO provider_standings(id, participant_id, sport_id, league_id, season_id, stage_id, group_id, 
-                               round_id, position, result, points, standing_rule_id) VALUES `
-	conflictQuery := ` ON CONFLICT (participant_id, season_id, round_id) DO UPDATE SET
-                                                       sport_id         = EXCLUDED.sport_id
-                                                      ,league_id        = EXCLUDED.league_id
-                                                      ,stage_id         = EXCLUDED.stage_id
-                                                      ,group_id         = EXCLUDED.group_id
-                                                      ,position         = EXCLUDED.position
-                                                      ,result           = EXCLUDED.result
-                                                      ,points           = EXCLUDED.points
-                                                      ,standing_rule_id = EXCLUDED.standing_rule_id
-                                                      ,updated_at       = NOW()
-                       RETURNING id, participant_id`
-
-	var qi string
 	for _, v := range data {
-		qi += fmt.Sprintf("(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s),",
-			db.CastInterfaceString(v.GetInt("id")),
-			db.CastInterfaceString(v.GetInt("participant_id")),
-			db.CastInterfaceString(v.GetInt("sport_id")),
-			db.CastInterfaceString(v.GetInt("league_id")),
-			db.CastInterfaceString(v.GetInt("season_id")),
-			db.CastInterfaceString(v.GetInt("stage_id")),
-			db.CastInterfaceString(v.GetInt("group_id")),
-			db.CastInterfaceString(targetRoundID),
-			db.CastInterfaceString(v.GetInt("position")),
-			db.CastInterfaceString(string(v.GetStringBytes("result"))),
-			db.CastInterfaceString(v.GetInt("points")),
-			db.CastInterfaceString(v.GetInt("standing_rule_id")),
-		)
-	}
-
-	standingByParticipant := make(map[int]int64, len(data))
-	if strings.Compare(qi, "") != 0 {
-		q := query + strings.TrimRight(qi, ",") + conflictQuery
-		rows, err := db.DBx.PGxPool.Query(context.Background(), q)
-		if err != nil {
-			logs.ErrorLog("upsertStandingsLive", "UpsertStandingsLive", err)
-			return
-		}
-		for rows.Next() {
-			var sID int64
-			var pID int
-			if scanErr := rows.Scan(&sID, &pID); scanErr == nil {
-				standingByParticipant[pID] = sID
-			}
-		}
-		rows.Close()
-	}
-
-	var standingIDs []string
-	for _, sID := range standingByParticipant {
-		standingIDs = append(standingIDs, strconv.FormatInt(sID, 10))
-	}
-	if len(standingIDs) > 0 {
-		delQuery := fmt.Sprintf("DELETE FROM provider_standings_details WHERE standing_id IN (%s)", strings.Join(standingIDs, ","))
-		_, _ = db.DBx.PGxPool.Exec(context.Background(), delQuery)
-	}
-
-	detailsQuery := `INSERT INTO provider_standings_details(id, standing_id, type_id, standing_type, value) VALUES `
-	detailsConflict := ` ON CONFLICT (id) DO UPDATE SET standing_id   = EXCLUDED.standing_id
-                                                       ,type_id       = EXCLUDED.type_id
-                                                       ,value         = EXCLUDED.value
-                                                       ,standing_type = EXCLUDED.standing_type
-                                                       ,updated_at    = NOW()`
-	var dqi string
-	for _, tm := range data {
-		pID := tm.GetInt("participant_id")
-		sID, ok := standingByParticipant[pID]
-		if !ok || sID <= 0 {
+		seasonID := v.GetInt("season_id")
+		participantID := v.GetInt("participant_id")
+		leagueID := v.GetInt("league_id")
+		if seasonID <= 0 || participantID <= 0 || leagueID <= 0 {
 			continue
 		}
-		for _, v := range tm.GetArray("details") {
-			typeID := v.GetInt("type_id")
+
+		stageID := v.GetInt64("stage_id")
+		key := [2]int{seasonID, participantID}
+		if prev, exists := byKey[key]; exists {
+			// Если в сезоне несколько стадий, оставляем более актуальную (с большим stage_id)
+			if stageID < prev.stageID {
+				continue
+			}
+		} else {
+			keysOrder = append(keysOrder, key)
+		}
+
+		var (
+			played, wins, draws, lost    int
+			scored, conceded, gd, totPts int
+			hasGD, hasTotPts             bool
+			detailsMap                   = make(map[string]int)
+		)
+
+		for _, det := range v.GetArray("details") {
+			typeID := det.GetInt("type_id")
 			if typeID <= 0 {
 				continue
 			}
-			syntheticDetailID := sID*10000 + int64(typeID)
-			dqi += fmt.Sprintf("(%s, %s, %s, %s, %s),",
-				db.CastInterfaceString(syntheticDetailID),
-				db.CastInterfaceString(sID),
-				db.CastInterfaceString(typeID),
-				db.CastInterfaceString(string(v.GetStringBytes("standing_type"))),
-				db.CastInterfaceString(v.GetInt("value")),
-			)
+			val := det.GetInt("value")
+			detailsMap[strconv.Itoa(typeID)] = val
+			switch typeID {
+			case 129:
+				played = val
+			case 130:
+				wins = val
+			case 131:
+				draws = val
+			case 132:
+				lost = val
+			case 133:
+				scored = val
+			case 134:
+				conceded = val
+			case 179:
+				gd = val
+				hasGD = true
+			case 187:
+				totPts = val
+				hasTotPts = true
+			}
+		}
+
+		points := v.GetInt("points")
+		if points == 0 && hasTotPts {
+			points = totPts
+		}
+		if !hasGD {
+			gd = scored - conceded
+		}
+
+		var groupIDPtr *int
+		if g := v.GetInt("group_id"); g > 0 {
+			groupIDPtr = &g
+		}
+		var roundIDPtr *int
+		if r := v.GetInt("round_id"); r > 0 {
+			roundIDPtr = &r
+		}
+
+		ruleID := v.GetInt("standing_rule_id")
+		if ruleID <= 0 {
+			if ruleObj := v.Get("rule"); ruleObj != nil {
+				ruleID = ruleObj.GetInt("id")
+			}
+		}
+		var ruleIDPtr *int
+		if ruleID > 0 {
+			ruleIDPtr = &ruleID
+		}
+
+		detailsBytes, _ := json.Marshal(detailsMap)
+		if len(detailsBytes) == 0 {
+			detailsBytes = []byte("{}")
+		}
+
+		byKey[key] = seasonStandingRow{
+			seasonID:       seasonID,
+			participantID:  participantID,
+			providerID:     v.GetInt64("id"),
+			sportID:        v.GetInt("sport_id"),
+			leagueID:       leagueID,
+			stageID:        stageID,
+			groupID:        groupIDPtr,
+			roundID:        roundIDPtr,
+			position:       v.GetInt("position"),
+			result:         string(v.GetStringBytes("result")),
+			points:         points,
+			played:         played,
+			wins:           wins,
+			draws:          draws,
+			lost:           lost,
+			scored:         scored,
+			conceded:       conceded,
+			goalDifference: gd,
+			standingRuleID: ruleIDPtr,
+			detailsJSON:    detailsBytes,
 		}
 	}
 
-	if strings.Compare(dqi, "") != 0 {
-		q := detailsQuery + strings.TrimRight(dqi, ",") + detailsConflict
-		if _, err := db.DBx.PGxPool.Exec(context.Background(), q); err != nil {
-			logs.ErrorLog("upsertStandingsLive", "UpsertStandingsDetailsLive", err)
+	rows := make([]seasonStandingRow, 0, len(keysOrder))
+	for _, key := range keysOrder {
+		rows = append(rows, byKey[key])
+	}
+	return rows
+}
+
+func upsertSeasonStandingsSource(d *fastjson.Value, source, taskLogName string) {
+	rows := parseSeasonStandingRows(d)
+	if len(rows) == 0 {
+		return
+	}
+
+	const upsertSQL = `
+		INSERT INTO provider_season_standings (
+			season_id, participant_id, provider_id, sport_id, league_id,
+			stage_id, group_id, round_id, position, result,
+			points, played, wins, draws, lost,
+			scored, conceded, goal_difference, standing_rule_id,
+			source, details, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, $10,
+			$11, $12, $13, $14, $15,
+			$16, $17, $18, $19,
+			$20, $21, NOW(), NOW()
+		)
+		ON CONFLICT (season_id, participant_id) DO UPDATE SET
+			provider_id      = CASE WHEN EXCLUDED.provider_id > 0 THEN EXCLUDED.provider_id ELSE provider_season_standings.provider_id END,
+			sport_id         = COALESCE(NULLIF(EXCLUDED.sport_id, 0), provider_season_standings.sport_id),
+			league_id        = EXCLUDED.league_id,
+			stage_id         = CASE WHEN EXCLUDED.stage_id > 0 THEN EXCLUDED.stage_id ELSE provider_season_standings.stage_id END,
+			group_id         = COALESCE(EXCLUDED.group_id, provider_season_standings.group_id),
+			round_id         = COALESCE(EXCLUDED.round_id, provider_season_standings.round_id),
+			position         = EXCLUDED.position,
+			result           = EXCLUDED.result,
+			points           = EXCLUDED.points,
+			played           = EXCLUDED.played,
+			wins             = EXCLUDED.wins,
+			draws            = EXCLUDED.draws,
+			lost             = EXCLUDED.lost,
+			scored           = EXCLUDED.scored,
+			conceded         = EXCLUDED.conceded,
+			goal_difference  = EXCLUDED.goal_difference,
+			standing_rule_id = COALESCE(EXCLUDED.standing_rule_id, provider_season_standings.standing_rule_id),
+			source           = EXCLUDED.source,
+			details          = EXCLUDED.details,
+			updated_at       = NOW()
+	`
+
+	batch := &pgx.Batch{}
+	for _, r := range rows {
+		batch.Queue(upsertSQL,
+			r.seasonID, r.participantID, r.providerID, r.sportID, r.leagueID,
+			r.stageID, r.groupID, r.roundID, r.position, r.result,
+			r.points, r.played, r.wins, r.draws, r.lost,
+			r.scored, r.conceded, r.goalDifference, r.standingRuleID,
+			source, r.detailsJSON,
+		)
+	}
+
+	br := db.DBx.PGxPool.SendBatch(context.Background(), batch)
+	for range rows {
+		if _, err := br.Exec(); err != nil {
+			logs.ErrorLog(taskLogName, "upsertSeasonStandingsSource", err)
 		}
 	}
+	_ = br.Close()
 
 	UpsertGroup(d)
 	UpsertStandingsPositionRules(d)
@@ -207,17 +308,22 @@ func UpsertStandingsPositionRules(d *fastjson.Value) {
                                                       ,position = EXCLUDED.position
                                                       ,updated_at = NOW()`
 
-	var qi string
+	rulesByID := make(map[int]string)
 	for _, form := range data {
 		v := form.Get("rule")
-		if v.GetInt("id") != 0 {
-			qi += fmt.Sprintf("(%s, %s, %s, %s, %s),",
+		if v != nil && v.GetInt("id") != 0 {
+			rulesByID[v.GetInt("id")] = fmt.Sprintf("(%s, %s, %s, %s, %s),",
 				db.CastInterfaceString(v.GetInt("id")),
 				db.CastInterfaceString(string(v.GetStringBytes("model_type"))),
 				db.CastInterfaceString(v.GetInt("model_id")),
 				db.CastInterfaceString(v.GetInt("type_id")),
 				db.CastInterfaceString(v.GetInt("position")))
 		}
+	}
+
+	var qi string
+	for _, row := range rulesByID {
+		qi += row
 	}
 
 	if strings.Compare(qi, "") != 0 {

@@ -337,8 +337,16 @@ SELECT pf.id AS fixture_id,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Home' LIMIT 1), '') AS odds_home_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Draw' LIMIT 1), '') AS odds_draw_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Away' LIMIT 1), '') AS odds_away_str,
-       COALESCE((SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1), 10) AS home_rank,
-       COALESCE((SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = ta.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1), 10) AS away_rank
+       COALESCE(
+           (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = th.id AND pss.season_id = pf.season_id),
+           (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
+           10
+       ) AS home_rank,
+       COALESCE(
+           (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = ta.id AND pss.season_id = pf.season_id),
+           (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = ta.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
+           10
+       ) AS away_rank
 FROM provider_fixtures pf
 JOIN provider_fixtures_participants fh ON fh.fixture_id = pf.id AND fh.location = 'home'
 JOIN provider_teams th ON th.id = fh.participant_id

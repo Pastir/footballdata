@@ -148,6 +148,7 @@ func GetRoundResultsByRoundID(ctx context.Context, pool *pgxpool.Pool, roundID i
 				r.starting_at,
 				r.season_id,
 				s.name AS season_name,
+				COALESCE(s.is_current, false) AS season_is_current,
 				s.league_id,
 				l.name AS league_name
 			FROM provider_rounds r
@@ -155,6 +156,21 @@ func GetRoundResultsByRoundID(ctx context.Context, pool *pgxpool.Pool, roundID i
 			JOIN provider_leagues l ON l.id = s.league_id
 			WHERE r.id = $1
 			LIMIT 1
+		),
+		active_round AS (
+			SELECT
+				c.season_id,
+				CASE
+					WHEN nr.next_round_id IS NOT NULL AND EXISTS (
+						SELECT 1 FROM provider_fixtures pf
+						WHERE pf.round_id = nr.next_round_id
+						  AND (pf.starting_at <= (NOW() AT TIME ZONE 'UTC') OR COALESCE(pf.state_id, 1) <> 1)
+					)
+					THEN NULLIF(regexp_replace(nr.next_round_name, '[^0-9]', '', 'g'), '')::int
+					ELSE NULLIF(regexp_replace(nr.last_round_name, '[^0-9]', '', 'g'), '')::int
+				END AS active_round_num
+			FROM cur c
+			LEFT JOIN LATERAL get_neighbor_rounds(c.season_id) nr ON true
 		)
 		SELECT 
 			c.round_id,
@@ -186,8 +202,17 @@ func GetRoundResultsByRoundID(ctx context.Context, pool *pgxpool.Pool, roundID i
 				  )
 				ORDER BY NULLIF(regexp_replace(pr_next.name, '[^0-9]', '', 'g'), '')::int ASC NULLS LAST, pr_next.starting_at ASC
 				LIMIT 1
-			), 0) AS next_round_id
+			), 0) AS next_round_id,
+			(
+				NOT c.season_is_current
+				OR (
+					c.round_num IS NOT NULL
+					AND ar.active_round_num IS NOT NULL
+					AND c.round_num < ar.active_round_num
+				)
+			) AS is_archive_snapshot
 		FROM cur c
+		LEFT JOIN active_round ar ON ar.season_id = c.season_id
 	`
 
 	var info LeagueSeasonInfo
@@ -200,6 +225,7 @@ func GetRoundResultsByRoundID(ctx context.Context, pool *pgxpool.Pool, roundID i
 		&info.LeagueName,
 		&info.PrevRoundID,
 		&info.NextRoundID,
+		&info.ArchiveSnapshot,
 	); err != nil {
 		return nil, nil, fmt.Errorf("round metadata not found for round %d: %w", roundID, err)
 	}

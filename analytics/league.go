@@ -37,6 +37,10 @@ type LeagueSeasonInfo struct {
 
 	// Локаль для названий команд (например, "en", "ru", "ua")
 	Locale string
+
+	// ArchiveSnapshot указывает, что запрашивается строго исторический срез конкретного архивного тура
+	// из потуровой таблицы provider_standings (а не актуальная таблица сезона из provider_season_standings).
+	ArchiveSnapshot bool
 }
 
 // GetLeagueSeasonInfo возвращает полный контекст лиги и сезона одним запросом:
@@ -61,10 +65,20 @@ round_count AS (
     JOIN season s ON pr.season_id = s.season_id
 ),
 team_count AS (
-    SELECT COUNT(DISTINCT ps2.participant_id) AS cnt
-    FROM provider_standings ps2
-    JOIN season s ON true
-    JOIN LATERAL get_neighbor_rounds(s.season_id) nr ON ps2.round_id = nr.last_round_id
+    SELECT COALESCE(
+        NULLIF((
+            SELECT COUNT(DISTINCT pss.participant_id)
+            FROM provider_season_standings pss
+            JOIN season s ON pss.season_id = s.season_id
+        ), 0),
+        (
+            SELECT COUNT(DISTINCT ps2.participant_id)
+            FROM provider_standings ps2
+            JOIN season s ON true
+            JOIN LATERAL get_neighbor_rounds(s.season_id) nr ON ps2.round_id = nr.last_round_id
+        ),
+        0
+    ) AS cnt
 )
 SELECT s.league_id,
        s.league_name,

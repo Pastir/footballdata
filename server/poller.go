@@ -104,6 +104,7 @@ func (p *LivePoller) PollOnce(ctx context.Context) ([]analytics.RoundResultMatch
 	p.store.SetMatches(matches)
 
 	changedLeagues := make(map[int]int)
+	finishedLeagues := make(map[int]bool)
 	newlyFinished := false
 	inPlayCount := 0
 
@@ -125,6 +126,9 @@ func (p *LivePoller) PollOnce(ctx context.Context) ([]analytics.RoundResultMatch
 				}
 				if (curState == "FT" || curState == "AET" || curState == "FTP") && prev.StateShort != curState {
 					newlyFinished = true
+					if m.LeagueID > 0 {
+						finishedLeagues[m.LeagueID] = true
+					}
 				}
 			}
 		}
@@ -151,6 +155,15 @@ func (p *LivePoller) PollOnce(ctx context.Context) ([]analytics.RoundResultMatch
 	}
 
 	if newlyFinished && len(db.Prov.Endpoints) > 0 {
+		for leagueID := range finishedLeagues {
+			var seasonStTask config.TaskData
+			seasonStTask.Init()
+			seasonStTask.Args.TaskName = "upsertStandingsSeasons"
+			seasonStTask.Args.CurrentSeason = true
+			seasonStTask.Args.LeagueId = leagueID
+			handler.EndPoint(seasonStTask)
+		}
+
 		today := time.Now().UTC().Format("2006-01-02")
 		var xgTask config.TaskData
 		xgTask.Init()

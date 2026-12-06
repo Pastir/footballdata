@@ -135,6 +135,7 @@ func GetNextRoundFixtures(ctx context.Context, pool *pgxpool.Pool, info *LeagueS
 ), form AS (
     SELECT participant_id,
            nr.league_id,
+           nr.season_id,
            form,
            rounds,
            nr.last_round_id AS last_round_id,
@@ -145,17 +146,17 @@ func GetNextRoundFixtures(ctx context.Context, pool *pgxpool.Pool, info *LeagueS
     SELECT form.participant_id
            , form.form
            , form.last_round_id
-           , psr.position
-           , psr.standing_rule_id
+           , COALESCE(pss.position, psr.position) AS position
+           , COALESCE(pss.standing_rule_id, psr.standing_rule_id) AS standing_rule_id
            , pty.name
-           , psr.points
-           , psd.value AS overall_matches
-    FROM provider_standings AS psr
-    LEFT JOIN form ON (psr.round_id = form.last_round_id AND psr.participant_id = form.participant_id)
-    LEFT JOIN provider_standings_position_rules AS psru ON (psru.id = psr.standing_rule_id)
+           , COALESCE(pss.points, psr.points) AS points
+           , COALESCE(pss.played::text, psd.value) AS overall_matches
+    FROM form
+    LEFT JOIN provider_season_standings AS pss ON (pss.season_id = form.season_id AND pss.participant_id = form.participant_id)
+    LEFT JOIN provider_standings AS psr ON (psr.round_id = form.last_round_id AND psr.participant_id = form.participant_id)
+    LEFT JOIN provider_standings_position_rules AS psru ON (psru.id = COALESCE(pss.standing_rule_id, psr.standing_rule_id))
     LEFT JOIN provider_types AS pty ON (psru.type_id = pty.id)
     LEFT JOIN provider_standings_details AS psd ON (psr.id = psd.standing_id AND psd.type_id = 129)
-    WHERE psr.round_id = form.last_round_id AND psr.participant_id = form.participant_id
 )  SELECT pl.id AS league_id
           , pf.id AS fixture_id
           , pl.name AS league_name

@@ -41,7 +41,7 @@ func init() {
 		"upsertFixturesSeasons":         UpsertFixturesSeasons,
 		"UpsertFixturesLive":            UpsertFixturesLive,
 		"upsertStandings":               UpsertStandings,
-		"upsertStandingsSeasons":        UpsertStandings,
+		"upsertStandingsSeasons":        UpsertStandingsSeasons,
 		"upsertStandingsLive":           UpsertStandingsLive,
 		"upsertBookmakers":              UpsertBookmakers,
 		"upsertMarkets":                 UpsertMarkets,
