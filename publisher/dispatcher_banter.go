@@ -140,3 +140,110 @@ func dispatchBanter(ctx context.Context, taskData config.TaskData, log *zap.Logg
 	fmt.Printf("✅ Карточка аномалии успешно опубликована! Telegram Message ID: %d\n", msgID)
 	return nil
 }
+
+// dispatchRefreshBanterCaptions перегенерирует полные тексты и обновляет подписи (editMessageCaption)
+// у карточек аномалий, опубликованных за последние 36 часов.
+func dispatchRefreshBanterCaptions(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
+	pool := db.DBx.PGxPool
+	if pool == nil {
+		return fmt.Errorf("database connection pool is not initialized")
+	}
+
+	query := `
+		SELECT id, message_id, league_id, round_id
+		FROM telegram_publications
+		WHERE publication_type = 'banter'
+		  AND message_id IS NOT NULL
+		  AND league_id IS NOT NULL
+		  AND round_id IS NOT NULL
+		  AND created_at >= NOW() - INTERVAL '36 hours'
+	`
+	var args []interface{}
+	if lID := taskData.GetLeagueId(); lID > 0 {
+		args = append(args, lID)
+		query += " AND league_id = $1"
+	}
+	query += " ORDER BY id ASC;"
+
+	rows, err := pool.Query(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("query recent banter publications: %w", err)
+	}
+	defer rows.Close()
+
+	type banterPubRow struct {
+		pubID     int64
+		messageID int64
+		leagueID  int
+		roundID   int
+	}
+	var targets []banterPubRow
+	for rows.Next() {
+		var r banterPubRow
+		if err := rows.Scan(&r.pubID, &r.messageID, &r.leagueID, &r.roundID); err != nil {
+			return fmt.Errorf("scan banter pub row: %w", err)
+		}
+		targets = append(targets, r)
+	}
+
+	if len(targets) == 0 {
+		fmt.Println("ℹ️ За последние 36 часов опубликованных карточек banter не найдено.")
+		return nil
+	}
+
+	botUser := "football_data_lab_bot"
+	shortName := "data_lab"
+	if config.Config.WebApp != nil {
+		if config.Config.WebApp.BotUsername != "" {
+			botUser = strings.TrimPrefix(config.Config.WebApp.BotUsername, "@")
+		}
+		if config.Config.WebApp.BotShortName != "" {
+			shortName = config.Config.WebApp.BotShortName
+		}
+	}
+
+	tg := config.Config.TG
+	if taskData.GetPublish() && (tg == nil || tg.BotToken == "" || tg.ChannelID == "") {
+		return fmt.Errorf("telegram configuration missing")
+	}
+
+	for _, t := range targets {
+		anomalies, aErr := analytics.FindRoundAnomalies(ctx, pool, t.leagueID, t.roundID)
+		if aErr != nil || len(anomalies) == 0 {
+			log.Warn("no anomalies found while refreshing banter caption",
+				zap.Int64("pub_id", t.pubID),
+				zap.Int("league_id", t.leagueID),
+				zap.Int("round_id", t.roundID),
+				zap.Error(aErr),
+			)
+			continue
+		}
+
+		best := anomalies[0]
+		matchesURL := fmt.Sprintf("https://t.me/%s/%s?startapp=%d_matches", botUser, shortName, best.LeagueID)
+		tableURL := fmt.Sprintf("https://t.me/%s/%s?startapp=%d_table", botUser, shortName, best.LeagueID)
+		newCaption := copywriter.GenerateBanterPostHTML(best, matchesURL, tableURL)
+
+		fmt.Printf("\n=== ОБНОВЛЕНИЕ ПОДПИСИ КАРТОЧКИ #%d (Message ID: %d, Лига: %d) ===\n%s\n",
+			t.pubID, t.messageID, t.leagueID, newCaption)
+
+		if !taskData.GetPublish() {
+			continue
+		}
+
+		if err := EditMessageCaption(ctx, tg.BotToken, tg.ChannelID, t.messageID, newCaption, nil); err != nil {
+			return fmt.Errorf("editMessageCaption for message %d (pub %d): %w", t.messageID, t.pubID, err)
+		}
+
+		if _, uErr := pool.Exec(ctx,
+			"UPDATE telegram_publications SET text_content = $1, updated_at = NOW() WHERE id = $2",
+			newCaption, t.pubID,
+		); uErr != nil {
+			log.Warn("failed to update text_content in telegram_publications", zap.Int64("pub_id", t.pubID), zap.Error(uErr))
+		}
+
+		fmt.Printf("✅ Подпись карточки Message ID %d успешно обновлена в Telegram и БД!\n", t.messageID)
+	}
+
+	return nil
+}

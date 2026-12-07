@@ -86,6 +86,8 @@ func Dispatch(ctx context.Context, taskData config.TaskData) error {
 		return dispatchExpress(ctx, taskData, log)
 	case "banter", "anomaly", "anomalyCard", "banterCard":
 		return dispatchBanter(ctx, taskData, log)
+	case "refreshBanter", "repairBanter", "updateBanterCaptions":
+		return dispatchRefreshBanterCaptions(ctx, taskData, log)
 	case "rescheduledFixtures", "postponedFixtures", "midweekSingle":
 		return dispatchRescheduledFixtures(ctx, taskData, log)
 	case "settleBets", "expressResult", "expressResults", "settlement":

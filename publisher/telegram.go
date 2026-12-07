@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	tgAPISendPhoto       = "https://api.telegram.org/bot%s/sendPhoto"
-	tgAPISendDocument    = "https://api.telegram.org/bot%s/sendDocument"
-	tgAPISendMessage     = "https://api.telegram.org/bot%s/sendMessage"
-	tgAPISendRichMessage = "https://api.telegram.org/bot%s/sendRichMessage"
-	httpTimeout          = 30 * time.Second
+	tgAPISendPhoto          = "https://api.telegram.org/bot%s/sendPhoto"
+	tgAPISendDocument       = "https://api.telegram.org/bot%s/sendDocument"
+	tgAPISendMessage        = "https://api.telegram.org/bot%s/sendMessage"
+	tgAPISendRichMessage    = "https://api.telegram.org/bot%s/sendRichMessage"
+	tgAPIEditMessageCaption = "https://api.telegram.org/bot%s/editMessageCaption"
+	httpTimeout             = 30 * time.Second
 )
 
 var (
@@ -537,6 +538,65 @@ func PinChatMessage(ctx context.Context, botToken, channelID string, messageID i
 
 	if !tgResp.OK {
 		return fmt.Errorf("telegram pin api error: %s", tgResp.Description)
+	}
+
+	return nil
+}
+
+// EditMessageCaption обновляет HTML-подпись уже опубликованного медиа-поста в Telegram-канале (editMessageCaption).
+func EditMessageCaption(
+	ctx context.Context,
+	botToken, channelID string,
+	messageID int64,
+	caption string,
+	keyboard *InlineKeyboardMarkup,
+) error {
+	reqBody := map[string]interface{}{
+		"chat_id":    channelID,
+		"message_id": messageID,
+		"caption":    truncateHTMLCaption(caption, 1024),
+		"parse_mode": "HTML",
+	}
+	if keyboard != nil {
+		reqBody["reply_markup"] = keyboard
+	}
+
+	jsonBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return fmt.Errorf("marshal editMessageCaption body: %w", err)
+	}
+
+	url := fmt.Sprintf(tgAPIEditMessageCaption, botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
+	if err != nil {
+		return fmt.Errorf("new editMessageCaption request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := getTelegramClient(httpTimeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("http post editMessageCaption: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read editMessageCaption response: %w", err)
+	}
+
+	var tgResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err = json.Unmarshal(respBytes, &tgResp); err != nil {
+		return fmt.Errorf("parse editMessageCaption response (status %d): %w", resp.StatusCode, err)
+	}
+	if !tgResp.OK {
+		if strings.Contains(strings.ToLower(tgResp.Description), "message is not modified") {
+			return nil
+		}
+		return fmt.Errorf("telegram editMessageCaption error: %s", tgResp.Description)
 	}
 
 	return nil
