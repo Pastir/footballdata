@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Pastir/footballdata/analytics"
 	"github.com/Pastir/footballdata/config"
@@ -42,6 +44,16 @@ func GenerateBanterPostHTML(a analytics.MatchAnomaly, matchesURL string, tableUR
 	return generateBanterDeterministic(a, footer)
 }
 
+var cheapGeminiLiteModels = []string{
+	"gemini-3.5-flash-lite",
+	"gemini-3.1-flash-lite",
+	"gemini-flash-lite-latest",
+}
+
+func isGeminiProvider(name string, p config.LLMProviderConf) bool {
+	return name == "gemini" || strings.Contains(strings.ToLower(p.BaseURL), "generativelanguage.googleapis.com")
+}
+
 func buildBanterLLMCandidates(llmCfg *config.LLMConf) []config.LLMProviderConf {
 	if llmCfg == nil || len(llmCfg.Providers) == 0 {
 		return nil
@@ -66,27 +78,111 @@ func buildBanterLLMCandidates(llmCfg *config.LLMConf) []config.LLMProviderConf {
 	}
 	order = append(order, llmCfg.FallbackOrder...)
 
-	var geminiBase *config.LLMProviderConf
+	var deferredHeavyGemini []config.LLMProviderConf
 	for _, name := range order {
-		if p, ok := llmCfg.Providers[name]; ok {
-			add(p)
-			if geminiBase == nil && (name == "gemini" || strings.Contains(p.BaseURL, "generativelanguage.googleapis.com")) && p.APIKey != "" {
-				cp := p
-				geminiBase = &cp
+		p, ok := llmCfg.Providers[name]
+		if !ok || p.APIKey == "" || p.BaseURL == "" {
+			continue
+		}
+		if isGeminiProvider(name, p) {
+			// Приоритет отдаём быстрым и дешёвым flash-lite моделям без лишнего расхода thinking-токенов
+			if strings.Contains(strings.ToLower(p.Model), "lite") {
+				add(p)
+			} else if p.Model != "" {
+				deferredHeavyGemini = append(deferredHeavyGemini, p)
 			}
+			for _, fm := range cheapGeminiLiteModels {
+				cp := p
+				cp.Model = fm
+				add(cp)
+			}
+			continue
 		}
-	}
-	if geminiBase != nil {
-		for _, fm := range []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"} {
-			cp := *geminiBase
-			cp.Model = fm
-			add(cp)
-		}
-	}
-	for _, p := range llmCfg.Providers {
 		add(p)
 	}
+
+	for name, p := range llmCfg.Providers {
+		if isGeminiProvider(name, p) && !strings.Contains(strings.ToLower(p.Model), "lite") {
+			deferredHeavyGemini = append(deferredHeavyGemini, p)
+			for _, fm := range cheapGeminiLiteModels {
+				cp := p
+				cp.Model = fm
+				add(cp)
+			}
+			continue
+		}
+		add(p)
+	}
+
+	// Более тяжёлую модель (например gemini-3.5-flash) оставляем только как самый последний резерв
+	for _, hp := range deferredHeavyGemini {
+		add(hp)
+	}
 	return list
+}
+
+func cleanAndValidateBanterLLMText(raw string, maxRunes int) (string, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "```html")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.TrimSpace(s)
+
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		s = trimToCompleteParagraphOrSentence(s, maxRunes)
+	}
+
+	if utf8.RuneCountInString(s) < 180 {
+		return "", false
+	}
+
+	// Проверяем баланс базовых HTML-тегов Telegram
+	if strings.Count(s, "<b>") != strings.Count(s, "</b>") ||
+		strings.Count(s, "<i>") != strings.Count(s, "</i>") ||
+		strings.Count(s, "<") != strings.Count(s, ">") {
+		return "", false
+	}
+
+	// Проверяем, что текст не оборван на полуслове или цифре (например «Парижане владели мячом 7» или «Байер снова устро»)
+	tail := strings.TrimSpace(s)
+	for {
+		trimmed := strings.TrimSuffix(strings.TrimSuffix(tail, "</b>"), "</i>")
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == tail {
+			break
+		}
+		tail = trimmed
+	}
+	if tail == "" {
+		return "", false
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(tail)
+	if unicode.IsLetter(lastRune) || unicode.IsDigit(lastRune) || lastRune == ',' || lastRune == ':' || lastRune == ';' || lastRune == '-' || lastRune == '«' {
+		return "", false
+	}
+
+	return s, true
+}
+
+func trimToCompleteParagraphOrSentence(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	sub := string(runes[:maxRunes])
+	if idx := strings.LastIndex(sub, "\n\n"); idx >= len(sub)/2 {
+		return strings.TrimSpace(sub[:idx])
+	}
+	if idx := strings.LastIndex(sub, "\n"); idx >= len(sub)/2 {
+		return strings.TrimSpace(sub[:idx])
+	}
+	for i := len(runes[:maxRunes]) - 1; i >= maxRunes/2; i-- {
+		if runes[i] == '.' || runes[i] == '!' || runes[i] == '?' {
+			return strings.TrimSpace(string(runes[:i+1]))
+		}
+	}
+	return strings.TrimSpace(sub)
 }
 
 func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analytics.MatchAnomaly, footer string) (string, error) {
@@ -128,7 +224,8 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 • Владение: <b>...% vs ...%</b>
 (и ключевой факт развязки или сейвов).
 5. В конце задай 1 короткий вопрос подписчикам для обсуждения.
-6. Строго используй ТОЛЬКО переданные цифры и минуты голов. Не выдумывай фамилии или рекорды. Не используй Markdown (** или #), только HTML <b> и <i>. Не добавляй ссылки внизу — они добавляются автоматически.`
+6. Объём всего текста — компактный (500–750 символов), чтобы он гарантированно поместился в подпись к фото Telegram целиком.
+7. Строго используй ТОЛЬКО переданные цифры и минуты голов. Не выдумывай фамилии или рекорды. Не используй Markdown (** или #), только HTML <b> и <i>. Не добавляй ссылки внизу — они добавляются автоматически.`
 
 	userPrompt := fmt.Sprintf(
 		"Лига: %s (%s)\nКатегория события: %s (%s)\nМатч: %s %d : %d %s\nСводка: %s\nЦитата/Факт: %s\nХронология всех голов: %s%s\nСтатистика (Хозяева vs Гости):\n- xG: %.2f vs %.2f\n- Удары: %d vs %d\n- Владение: %d%% vs %d%%\n- Сейвы: %d vs %d",
@@ -145,6 +242,11 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 		a.HomeSaves, a.AwaySaves,
 	)
 
+	maxContentRunes := 1010 - utf8.RuneCountInString(footer)
+	if maxContentRunes < 400 {
+		maxContentRunes = 800
+	}
+
 	client := &http.Client{Timeout: 30 * time.Second}
 	for _, provider := range candidates {
 		reqBody := chatRequest{
@@ -154,7 +256,7 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 				{Role: "user", Content: userPrompt},
 			},
 			Temperature: 0.65,
-			MaxTokens:   1200,
+			MaxTokens:   4096,
 		}
 
 		bodyBytes, err := json.Marshal(reqBody)
@@ -190,9 +292,13 @@ func generateBanterViaLLM(ctx context.Context, llmCfg *config.LLMConf, a analyti
 			continue
 		}
 
-		content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
-		content = strings.ReplaceAll(content, "**", "")
-		if content != "" {
+		choice := chatResp.Choices[0]
+		if strings.EqualFold(choice.FinishReason, "length") || strings.EqualFold(choice.FinishReason, "max_tokens") {
+			// Ответ был оборван по лимиту токенов (например из-за внутренних thinking-токенов) — пробуем следующую модель
+			continue
+		}
+
+		if content, ok := cleanAndValidateBanterLLMText(choice.Message.Content, maxContentRunes); ok {
 			return fmt.Sprintf("%s\n\n%s", content, footer), nil
 		}
 	}

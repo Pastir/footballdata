@@ -65,7 +65,8 @@ type chatRequest struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message chatMessage `json:"message"`
+		Message      chatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -91,7 +92,7 @@ func (c *LLMClient) GeneratePost(ctx context.Context, pack FactPack) (string, er
 			{Role: "user", Content: userPrompt},
 		},
 		Temperature: 0.7,
-		MaxTokens:   600,
+		MaxTokens:   2048,
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -125,7 +126,12 @@ func (c *LLMClient) GeneratePost(ctx context.Context, pack FactPack) (string, er
 		return GenerateFallbackPost(pack), nil
 	}
 
-	resultText := chatResp.Choices[0].Message.Content
+	choice := chatResp.Choices[0]
+	if choice.FinishReason == "length" || choice.FinishReason == "max_tokens" {
+		return GenerateFallbackPost(pack), nil
+	}
+
+	resultText := choice.Message.Content
 	if err = ValidatePost(resultText, true); err != nil {
 		// Если ответ модели не прошёл валидацию по длине, используем проверенный fallback
 		return GenerateFallbackPost(pack), nil

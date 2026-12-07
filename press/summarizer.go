@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Pastir/footballdata/config"
 )
@@ -32,6 +34,16 @@ type llmCandidate struct {
 	Model   string
 	BaseURL string
 	APIKey  string
+}
+
+var cheapGeminiLiteModels = []string{
+	"gemini-3.5-flash-lite",
+	"gemini-3.1-flash-lite",
+	"gemini-flash-lite-latest",
+}
+
+func isGeminiProvider(name string, p config.LLMProviderConf) bool {
+	return name == "gemini" || strings.Contains(strings.ToLower(p.BaseURL), "generativelanguage.googleapis.com")
 }
 
 func buildLLMCandidates(llmCfg *config.LLMConf) []llmCandidate {
@@ -67,33 +79,81 @@ func buildLLMCandidates(llmCfg *config.LLMConf) []llmCandidate {
 	}
 	order = append(order, llmCfg.FallbackOrder...)
 
-	var geminiTemplate *config.LLMProviderConf
+	type namedProvider struct {
+		name string
+		conf config.LLMProviderConf
+	}
+	var deferredHeavyGemini []namedProvider
+
 	for _, name := range order {
-		if p, ok := llmCfg.Providers[name]; ok {
-			addCandidate(name, p)
-			if geminiTemplate == nil && (name == "gemini" || strings.Contains(p.BaseURL, "generativelanguage.googleapis.com")) && p.APIKey != "" {
-				cp := p
-				geminiTemplate = &cp
+		p, ok := llmCfg.Providers[name]
+		if !ok || p.APIKey == "" || p.BaseURL == "" {
+			continue
+		}
+		if isGeminiProvider(name, p) {
+			// В первую очередь используем дешёвые и быстрые flash-lite модели
+			if strings.Contains(strings.ToLower(p.Model), "lite") {
+				addCandidate(name, p)
+			} else if p.Model != "" {
+				deferredHeavyGemini = append(deferredHeavyGemini, namedProvider{name: name, conf: p})
 			}
+			for _, fallbackModel := range cheapGeminiLiteModels {
+				alt := p
+				alt.Model = fallbackModel
+				addCandidate("gemini:"+fallbackModel, alt)
+			}
+			continue
 		}
-	}
-
-	// Автоматический каскад актуальных лёгких резервных моделей Gemini 3.x на том же бесплатном ключе
-	// (защита от 503 UNAVAILABLE и долгих раздумий основной модели в часы пик).
-	if geminiTemplate != nil {
-		for _, fallbackModel := range []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"} {
-			alt := *geminiTemplate
-			alt.Model = fallbackModel
-			addCandidate("gemini:"+fallbackModel, alt)
-		}
-	}
-
-	// Подхватываем любые оставшиеся настроенные провайдеры из карты Providers
-	for name, p := range llmCfg.Providers {
 		addCandidate(name, p)
 	}
 
+	// Подхватываем оставшиеся провайдеры
+	for name, p := range llmCfg.Providers {
+		if isGeminiProvider(name, p) && !strings.Contains(strings.ToLower(p.Model), "lite") {
+			deferredHeavyGemini = append(deferredHeavyGemini, namedProvider{name: name, conf: p})
+			for _, fallbackModel := range cheapGeminiLiteModels {
+				alt := p
+				alt.Model = fallbackModel
+				addCandidate("gemini:"+fallbackModel, alt)
+			}
+			continue
+		}
+		addCandidate(name, p)
+	}
+
+	for _, hp := range deferredHeavyGemini {
+		addCandidate(hp.name, hp.conf)
+	}
+
 	return list
+}
+
+func isCompletePressSummary(s string) bool {
+	if utf8.RuneCountInString(s) < 200 {
+		return false
+	}
+	if strings.Count(s, "<b>") != strings.Count(s, "</b>") ||
+		strings.Count(s, "<i>") != strings.Count(s, "</i>") ||
+		strings.Count(s, "<") != strings.Count(s, ">") {
+		return false
+	}
+	tail := strings.TrimSpace(s)
+	for {
+		trimmed := strings.TrimSuffix(strings.TrimSuffix(tail, "</b>"), "</i>")
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == tail {
+			break
+		}
+		tail = trimmed
+	}
+	if tail == "" {
+		return false
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(tail)
+	if unicode.IsLetter(lastRune) || unicode.IsDigit(lastRune) || lastRune == ',' || lastRune == ':' || lastRune == ';' || lastRune == '-' || lastRune == '«' {
+		return false
+	}
+	return true
 }
 
 var markdownBoldRe = strings.NewReplacer("**", "")
@@ -122,7 +182,8 @@ type openAIChatRequest struct {
 
 type openAIChatResponse struct {
 	Choices []struct {
-		Message openAIChatMessage `json:"message"`
+		Message      openAIChatMessage `json:"message"`
+		FinishReason string            `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -164,7 +225,7 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, a Article) (string, er
 				{Role: "user", Content: userContent},
 			},
 			Temperature: 0.65,
-			MaxTokens:   1800,
+			MaxTokens:   4096,
 		}
 
 		bodyBytes, err := json.Marshal(reqPayload)
@@ -207,10 +268,17 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, a Article) (string, er
 			if status == http.StatusOK {
 				var chatResp openAIChatResponse
 				if uErr := json.Unmarshal(respBytes, &chatResp); uErr == nil && len(chatResp.Choices) > 0 {
-					text := sanitizeTelegramLLMHTML(chatResp.Choices[0].Message.Content)
-					if text != "" {
+					choice := chatResp.Choices[0]
+					if strings.EqualFold(choice.FinishReason, "length") || strings.EqualFold(choice.FinishReason, "max_tokens") {
+						errs = append(errs, fmt.Sprintf("%s: truncated by finish_reason=%s", cand.Name, choice.FinishReason))
+						break
+					}
+					text := sanitizeTelegramLLMHTML(choice.Message.Content)
+					if isCompletePressSummary(text) {
 						return text, nil
 					}
+					errs = append(errs, fmt.Sprintf("%s: incomplete or truncated summary", cand.Name))
+					break
 				}
 				errs = append(errs, fmt.Sprintf("%s: empty choices", cand.Name))
 				break
