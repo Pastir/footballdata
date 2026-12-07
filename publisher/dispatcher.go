@@ -1548,6 +1548,7 @@ type PublishedFactHistoryItem struct {
 	StreakType   string
 	Length       int
 	EndFixtureID int64
+	PublishedAt  time.Time
 }
 
 // IsPublishableStreak проверяет, достаточно ли значима серия для отдельного поста в канале.
@@ -1572,22 +1573,31 @@ func IsPublishableStreak(rec analytics.StreakRecord) bool {
 	}
 }
 
+const factEntityCooldown = 7 * 24 * time.Hour
+
 // SelectBestStreakCandidate выбирает лучшую живую серию из всех активных лиг:
 // 1) Полностью исключает команды, чей последний матч серии (EndFixtureID) уже выходил в карточке (нет новых матчей);
-// 2) Отдаёт приоритет свежим (ранее не публиковавшимся) сериям и чередованию лиг;
-// 3) Если серия продолжается в новом туре (например, выросла с 6 до 7 побед), она публикуется тогда,
-//    когда нет более интересной новой серии.
+// 2) Вводит 3 уровня приоритета (Tier 1 -> Tier 2 -> Tier 3):
+//    - Tier 1: свежие клубы (не выходившие в facts за последние 7 дней) с новой, ранее не публиковавшейся серией;
+//    - Tier 2: клубы вне 7-дневного кулдауна с продолжением ранее публиковавшейся серии;
+//    - Tier 3: клубы внутри 7-дневного кулдауна, успевшие сыграть новый матч (выбираются только если в других клубах/лигах нет кандидатов Tier 1–2).
 func SelectBestStreakCandidate(
 	candidates []analytics.StreakRecord,
 	history []PublishedFactHistoryItem,
 	requireQualityThreshold bool,
 ) (*analytics.StreakRecord, bool) {
+	now := time.Now()
 	lastPublishedLeague := 0
+	secondLastLeague := 0
 	if len(history) > 0 {
 		lastPublishedLeague = history[0].LeagueID
 	}
+	if len(history) > 1 {
+		secondLastLeague = history[1].LeagueID
+	}
 
 	var bestRec *analytics.StreakRecord
+	bestTier := 99
 	bestEffectiveScore := -1e9
 
 	// Избегаем выбора двух разных скоупов одной и той же команды в рамках одного прохода (предпочитаем scope = "league")
@@ -1606,14 +1616,18 @@ func SelectBestStreakCandidate(
 
 		// 1. Если мы уже выпускали карточку по этой команде на ЭТОМ ЖЕ последнем матче (новых игр не было) — пропускаем!
 		alreadySameMatch := false
-		wasContinuation := false
+		wasSameStreakPublished := false
+		inCooldown7d := false
 		for _, h := range history {
 			if h.EntityID == rec.EntityID && endFixID > 0 && h.EndFixtureID == endFixID {
 				alreadySameMatch = true
 				break
 			}
-			if h.EntityID == rec.EntityID && h.StreakType == rec.StreakType && rec.Length > h.Length {
-				wasContinuation = true
+			if h.EntityID == rec.EntityID && !h.PublishedAt.IsZero() && now.Sub(h.PublishedAt) < factEntityCooldown {
+				inCooldown7d = true
+			}
+			if h.EntityID == rec.EntityID && h.StreakType == rec.StreakType {
+				wasSameStreakPublished = true
 			}
 		}
 		if alreadySameMatch {
@@ -1627,6 +1641,13 @@ func SelectBestStreakCandidate(
 			seenEntityInPass[rec.EntityID] = true
 		}
 
+		tier := 1
+		if inCooldown7d {
+			tier = 3
+		} else if wasSameStreakPublished {
+			tier = 2
+		}
+
 		effScore := rec.InterestScore
 		if effScore <= 0 {
 			effScore = float64(rec.Length) * 2.0
@@ -1637,21 +1658,18 @@ func SelectBestStreakCandidate(
 			effScore += 6.0
 		}
 
-		// Ротация лиг: небольшой бонус лигам, которые не выходили в самом последнем посте
+		// Ротация лиг: бонус чемпионатам, которые не выходили в последних двух выпусках facts
 		if lastPublishedLeague > 0 && rec.LeagueID != lastPublishedLeague {
-			effScore += 5.0
+			effScore += 6.0
+			if secondLastLeague > 0 && rec.LeagueID != secondLastLeague {
+				effScore += 3.0
+			}
 		}
 
-		// Если эту серию уже публиковали на меньшей длине (например, 6 побед -> 7 побед),
-		// понижаем приоритет, чтобы вперёд прошли новые яркие серии других команд/лиг,
-		// но если новых серий интереснее нет — продолжение серии выходит в эфир!
-		if wasContinuation && rec.Length%5 != 0 {
-			effScore -= 25.0
-		}
-
-		if bestRec == nil || effScore > bestEffectiveScore {
+		if bestRec == nil || tier < bestTier || (tier == bestTier && effScore > bestEffectiveScore) {
 			cp := rec
 			bestRec = &cp
+			bestTier = tier
 			bestEffectiveScore = effScore
 		}
 	}
@@ -1669,7 +1687,8 @@ func loadRecentPublishedFactsHistory(ctx context.Context, pool *pgxpool.Pool, ch
 	rows, err := pool.Query(ctx, `
 		SELECT COALESCE(league_id, 0),
 		       COALESCE(fixture_id, 0),
-		       COALESCE(metadata, '{}'::jsonb)
+		       COALESCE(metadata, '{}'::jsonb),
+		       COALESCE(published_at, created_at)
 		FROM telegram_publications
 		WHERE channel_id = $1
 		  AND publication_type = 'facts'
@@ -1687,7 +1706,8 @@ func loadRecentPublishedFactsHistory(ctx context.Context, pool *pgxpool.Pool, ch
 	for rows.Next() {
 		var lID, fixID int
 		var metaRaw []byte
-		if sErr := rows.Scan(&lID, &fixID, &metaRaw); sErr != nil {
+		var pubAt time.Time
+		if sErr := rows.Scan(&lID, &fixID, &metaRaw, &pubAt); sErr != nil {
 			continue
 		}
 		var meta struct {
@@ -1707,6 +1727,7 @@ func loadRecentPublishedFactsHistory(ctx context.Context, pool *pgxpool.Pool, ch
 				StreakType:   meta.StreakType,
 				Length:       meta.Length,
 				EndFixtureID: meta.EndFixtureID,
+				PublishedAt:  pubAt,
 			})
 		}
 	}

@@ -148,4 +148,47 @@ func TestSelectBestStreakCandidate_MultiLeagueAndContinuation(t *testing.T) {
 	if !ok || bestCont.EntityID != 10 || bestCont.Length != 7 {
 		t.Fatalf("expected extended 7-win streak (entity 10) to be selected when no fresh streak remains, got %+v", bestCont)
 	}
+
+	// 4. Случай: 7-дневный кулдаун на клуб — Барселона (entity 83, гигантский InterestScore 98.0) выходила 2 дня назад,
+	// сыграла новый матч fBarcaNew, но вперёд обязан выйти другой клуб из другой лиги (Наполи, score 21.6)!
+	fBarcaOld := int64(3001)
+	fBarcaNew := int64(3055)
+	candidatesCooldown := []analytics.StreakRecord{
+		{
+			LeagueID:      564,
+			EntityID:      83,
+			EntityName:    "Барселона",
+			StreakType:    analytics.StreakTypeTeamScoring,
+			Scope:         analytics.StreakScopeHome,
+			Length:        46,
+			EndFixtureID:  &fBarcaNew,
+			EndDate:       now,
+			InterestScore: 98.0,
+		},
+		{
+			LeagueID:      384,
+			EntityID:      50,
+			EntityName:    "Наполи",
+			StreakType:    analytics.StreakTypeTeamWin,
+			Scope:         analytics.StreakScopeLeague,
+			Length:        6,
+			EndFixtureID:  &fSerieA,
+			EndDate:       now,
+			InterestScore: 21.6,
+		},
+	}
+	historyRecentBarca := []publisher.PublishedFactHistoryItem{
+		{
+			LeagueID:     564,
+			EntityID:     83,
+			StreakType:   analytics.StreakTypeTeamScoring,
+			Length:       58,
+			EndFixtureID: fBarcaOld,
+			PublishedAt:  now.Add(-48 * time.Hour),
+		},
+	}
+	bestAfterCooldown, ok := publisher.SelectBestStreakCandidate(candidatesCooldown, historyRecentBarca, true)
+	if !ok || bestAfterCooldown.EntityID != 50 {
+		t.Fatalf("expected 7-day cooldown to defer Barcelona (entity 83) in favor of fresh club (entity 50), got %+v", bestAfterCooldown)
+	}
 }
