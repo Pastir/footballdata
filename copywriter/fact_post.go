@@ -61,20 +61,33 @@ func GenerateFactHTMLPost(rec analytics.StreakRecord, cfg FactPostConfig) string
 		b.WriteString(fmt.Sprintf("<i>%s</i>\n\n", scopeName))
 	}
 
-	// 2. Отметки лучшей серии сезона
-	if rec.IsRecordLeague {
-		b.WriteString("🔥 <b>ЛУЧШАЯ СЕРИЯ СЕЗОНА В ЛИГЕ!</b>\n")
-		if rec.PrevLeagueRecord > 0 {
-			b.WriteString(fmt.Sprintf("Предыдущий максимум сезона (%d) превзойдён!\n\n", rec.PrevLeagueRecord))
-		} else {
-			b.WriteString("Лучший показатель текущего розыгрыша турнира!\n\n")
+	// 2. Отметки лучшей серии сезона либо антирекорда (для серий без побед)
+	if analytics.IsNegativeStreakType(rec.StreakType) {
+		if rec.IsRecordLeague {
+			b.WriteString("⚠️ <b>АНТИРЕКОРД СЕЗОНА В ЛИГЕ!</b>\n")
+			b.WriteString("Самая затяжная серия без побед в текущем розыгрыше турнира!\n\n")
+		} else if rec.IsRecordClub {
+			b.WriteString("📉 <b>ХУДШАЯ СЕРИЯ КЛУБА В СЕЗОНЕ!</b>\n")
+			b.WriteString("Самая долгая безвыигрышная полоса команды в этом чемпионате.\n\n")
+		} else if rec.Length >= 8 {
+			b.WriteString("📉 <b>ЗАТЯЖНОЙ КРИЗИС В ЧЕМПИОНАТЕ!</b>\n")
+			b.WriteString(fmt.Sprintf("Команда не знает вкуса побед уже %d туров подряд.\n\n", rec.Length))
 		}
-	} else if rec.IsRecordClub {
-		b.WriteString("⭐ <b>ЛУЧШАЯ СЕРИЯ КЛУБА В СЕЗОНЕ!</b>\n")
-		if rec.PrevClubRecord > 0 {
-			b.WriteString(fmt.Sprintf("Предыдущий максимум команды (%d) остался позади.\n\n", rec.PrevClubRecord))
-		} else {
-			b.WriteString("Лучший отрезок команды в текущем сезоне!\n\n")
+	} else {
+		if rec.IsRecordLeague {
+			b.WriteString("🔥 <b>ЛУЧШАЯ СЕРИЯ СЕЗОНА В ЛИГЕ!</b>\n")
+			if rec.PrevLeagueRecord > 0 {
+				b.WriteString(fmt.Sprintf("Предыдущий максимум сезона (%d) превзойдён!\n\n", rec.PrevLeagueRecord))
+			} else {
+				b.WriteString("Лучший показатель текущего розыгрыша турнира!\n\n")
+			}
+		} else if rec.IsRecordClub {
+			b.WriteString("⭐ <b>ЛУЧШАЯ СЕРИЯ КЛУБА В СЕЗОНЕ!</b>\n")
+			if rec.PrevClubRecord > 0 {
+				b.WriteString(fmt.Sprintf("Предыдущий максимум команды (%d) остался позади.\n\n", rec.PrevClubRecord))
+			} else {
+				b.WriteString("Лучший отрезок команды в текущем сезоне!\n\n")
+			}
 		}
 	}
 

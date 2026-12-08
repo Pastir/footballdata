@@ -1,6 +1,7 @@
 package analytics
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -337,5 +338,55 @@ func TestDetectTeamStreaksFromMatches(t *testing.T) {
 
 	if !foundHomeWin {
 		t.Errorf("home win streak was not found")
+	}
+}
+
+func TestEvaluateRecordsAndScores_PositiveBeatsNegativeAndComparesAgainstOtherTeams(t *testing.T) {
+	records := []StreakRecord{
+		{
+			LeagueID:   384,
+			EntityID:   43,
+			EntityName: "Лацио",
+			StreakType: StreakTypeTeamUnbeaten,
+			Scope:      StreakScopeLeague,
+			Length:     15,
+		},
+		{
+			LeagueID:   384,
+			EntityID:   44,
+			EntityName: "Ювентус",
+			StreakType: StreakTypeTeamUnbeaten,
+			Scope:      StreakScopeLeague,
+			Length:     11,
+		},
+		{
+			LeagueID:   384,
+			EntityID:   99,
+			EntityName: "Сассуоло",
+			StreakType: StreakTypeTeamNoWin,
+			Scope:      StreakScopeLeague,
+			Length:     10,
+		},
+	}
+
+	evaluateRecordsAndScores(context.Background(), nil, records)
+
+	lazio := records[0]
+	juve := records[1]
+	sassuolo := records[2]
+
+	if !lazio.IsRecordLeague || lazio.PrevLeagueRecord != 11 {
+		t.Errorf("expected Lazio (15) to be league record ahead of Juve (11), got IsRecordLeague=%v, PrevLeagueRecord=%d",
+			lazio.IsRecordLeague, lazio.PrevLeagueRecord)
+	}
+	if juve.IsRecordLeague {
+		t.Errorf("expected Juve (11) not to be league record behind Lazio (15)")
+	}
+	if !sassuolo.IsRecordLeague {
+		t.Errorf("expected Sassuolo (10 no-win) to be flagged as league anti-record")
+	}
+	if lazio.InterestScore <= sassuolo.InterestScore {
+		t.Errorf("expected Lazio 15 unbeaten (%.1f) to score much higher than Sassuolo 10 no-win (%.1f)",
+			lazio.InterestScore, sassuolo.InterestScore)
 	}
 }

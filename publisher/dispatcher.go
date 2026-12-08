@@ -76,6 +76,8 @@ func Dispatch(ctx context.Context, taskData config.TaskData) error {
 		return dispatchLeadersEuro(ctx, taskData, log)
 	case "facts", "streaks", "factCard":
 		return dispatchFacts(ctx, taskData, log)
+	case "refreshFacts", "repairFacts", "updateFactsCards":
+		return dispatchRefreshFacts(ctx, taskData, log)
 	case "recalculateStreaks", "computeStreaks":
 		return dispatchRecalculateStreaks(ctx, taskData, log)
 	case "catalog", "leagues", "activeLeagues":
@@ -1567,7 +1569,7 @@ func IsPublishableStreak(rec analytics.StreakRecord) bool {
 	case analytics.StreakTypeTeamScoring:
 		return rec.Length >= 9
 	case analytics.StreakTypeTeamNoWin:
-		return rec.Length >= 7
+		return rec.Length >= 8
 	default:
 		return rec.Length >= 6
 	}
@@ -1916,6 +1918,143 @@ func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logge
 		if _, saveErr := storage.Create(ctx, pub); saveErr != nil {
 			log.Warn("failed to record publication to database", zap.Error(saveErr))
 		}
+	}
+
+	return nil
+}
+
+// dispatchRefreshFacts перерисовывает PNG-карточку и обновляет текст (через editMessageMedia)
+// для карточек facts, вышедших за последние 24 часа (например при актуализации бейджей антирекордов).
+func dispatchRefreshFacts(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
+	pool := db.DBx.PGxPool
+	if pool == nil {
+		return fmt.Errorf("database pool is not initialized")
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT id, message_id, COALESCE(league_id, 0), COALESCE(metadata, '{}'::jsonb)
+		FROM telegram_publications
+		WHERE publication_type = 'facts'
+		  AND status = 'published'
+		  AND message_id IS NOT NULL
+		  AND created_at >= NOW() - INTERVAL '24 hours'
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("query recent facts publications: %w", err)
+	}
+	defer rows.Close()
+
+	type factPubTarget struct {
+		pubID      int64
+		messageID  int64
+		leagueID   int
+		entityID   int64
+		streakType string
+		scope      string
+	}
+	var targets []factPubTarget
+	for rows.Next() {
+		var t factPubTarget
+		var metaRaw []byte
+		if err := rows.Scan(&t.pubID, &t.messageID, &t.leagueID, &metaRaw); err != nil {
+			continue
+		}
+		var meta struct {
+			EntityID   int64  `json:"entity_id"`
+			StreakType string `json:"streak_type"`
+			Scope      string `json:"scope"`
+		}
+		_ = json.Unmarshal(metaRaw, &meta)
+		t.entityID = meta.EntityID
+		t.streakType = meta.StreakType
+		t.scope = meta.Scope
+		if t.entityID > 0 {
+			targets = append(targets, t)
+		}
+	}
+
+	if len(targets) == 0 {
+		fmt.Println("ℹ️ За последние 24 часа опубликованных карточек facts не найдено.")
+		return nil
+	}
+
+	tg := config.Config.TG
+	if taskData.GetPublish() && (tg == nil || tg.BotToken == "" || tg.ChannelID == "") {
+		return fmt.Errorf("telegram configuration missing")
+	}
+
+	botUser := "football_data_lab_bot"
+	shortName := "data_lab"
+	baseURL := "https://t.me/football_data_lab_bot/data_lab"
+	if config.Config.WebApp != nil {
+		if config.Config.WebApp.BotUsername != "" {
+			botUser = config.Config.WebApp.BotUsername
+		}
+		if config.Config.WebApp.BotShortName != "" {
+			shortName = config.Config.WebApp.BotShortName
+		}
+		if config.Config.WebApp.BaseURL != "" {
+			baseURL = config.Config.WebApp.BaseURL
+		}
+	}
+
+	for _, t := range targets {
+		filter := analytics.StreaksFilter{
+			LeagueID:   t.leagueID,
+			StreakType: t.streakType,
+			Scope:      t.scope,
+			Locale:     "ru",
+		}
+		_, _ = analytics.ComputeAndSaveTeamStreaks(ctx, pool, filter)
+		streaks, sErr := analytics.GetTopActiveStreaks(ctx, pool, filter, 50)
+		if sErr != nil {
+			continue
+		}
+
+		var matched *analytics.StreakRecord
+		for i := range streaks {
+			if streaks[i].EntityID == t.entityID {
+				matched = &streaks[i]
+				break
+			}
+		}
+		if matched == nil {
+			continue
+		}
+
+		vm := viewmodel.BuildFactCardViewModel(*matched)
+		templatePath := filepath.Join("template", "fact_card_template.html")
+		outputPath := fmt.Sprintf("facts_refresh_%d_%d.png", matched.LeagueID, matched.EntityID)
+		if err := renderer.RenderFactCardPNG(vm, templatePath, outputPath); err != nil {
+			return fmt.Errorf("RenderFactCardPNG: %w", err)
+		}
+		defer os.Remove(outputPath)
+
+		postCfg := copywriter.FactPostConfig{
+			LeagueName:   matched.LeagueName,
+			LeagueID:     matched.LeagueID,
+			BotUsername:  botUser,
+			BotShortName: shortName,
+			BaseURL:      baseURL,
+		}
+		streakURL := fmt.Sprintf("https://t.me/%s/%s?startapp=%d_matches", botUser, shortName, matched.LeagueID)
+		tableURL := fmt.Sprintf("https://t.me/%s/%s?startapp=%d_table", botUser, shortName, matched.LeagueID)
+		postText := fmt.Sprintf("%s\n\n<a href=\"%s\">Все серии</a> · <a href=\"%s\">Турнирная таблица</a>",
+			copywriter.GenerateFactHTMLPost(*matched, postCfg), streakURL, tableURL)
+
+		fmt.Printf("\n=== ОБНОВЛЕНИЕ КАРТОЧКИ FACTS #%d (Message ID: %d, Бейдж: %s) ===\n%s\n",
+			t.pubID, t.messageID, vm.RecordBadge, postText)
+
+		if !taskData.GetPublish() {
+			continue
+		}
+
+		if err := EditMessagePhoto(ctx, tg.BotToken, tg.ChannelID, t.messageID, postText, outputPath, nil); err != nil {
+			return fmt.Errorf("editMessageMedia for message %d: %w", t.messageID, err)
+		}
+		_, _ = pool.Exec(ctx, "UPDATE telegram_publications SET text_content = $1, updated_at = NOW() WHERE id = $2", postText, t.pubID)
+		fmt.Printf("✅ Карточка и подпись Message ID %d успешно обновлены в Telegram!\n", t.messageID)
 	}
 
 	return nil

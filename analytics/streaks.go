@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v4/pgxpool"
@@ -640,6 +641,17 @@ func LoadStreakScopesMetadata(ctx context.Context, pool *pgxpool.Pool, locale st
 	return res, nil
 }
 
+// IsNegativeStreakType возвращает true для антисерий / кризисных серий (например, серия без побед).
+func IsNegativeStreakType(streakType string) bool {
+	switch streakType {
+	case StreakTypeTeamNoWin:
+		return true
+	default:
+		lower := strings.ToLower(streakType)
+		return strings.Contains(lower, "no_win") || strings.Contains(lower, "loss")
+	}
+}
+
 func minNotableLength(streakType string) int {
 	switch streakType {
 	case StreakTypeTeamWin, StreakTypeCoachWin:
@@ -658,58 +670,115 @@ func minNotableLength(streakType string) int {
 }
 
 func evaluateRecordsAndScores(ctx context.Context, pool *pgxpool.Pool, records []StreakRecord) {
+	type leagueKey struct {
+		leagueID   int
+		streakType string
+		scope      string
+	}
+	// Собираем максимальные длины активных серий по каждой тройке (лига, тип, скоуп) в текущем расчёте,
+	// чтобы корректно сравнивать команду с другими клубами лиги, а не с собственным вчерашним кэшем.
+	topInBatch := make(map[leagueKey]struct {
+		maxLen       int
+		maxEntity    int64
+		secondMaxLen int
+	})
+	for _, r := range records {
+		k := leagueKey{leagueID: r.LeagueID, streakType: r.StreakType, scope: r.Scope}
+		cur := topInBatch[k]
+		if r.Length > cur.maxLen {
+			if cur.maxEntity != 0 && cur.maxEntity != r.EntityID {
+				cur.secondMaxLen = cur.maxLen
+			}
+			cur.maxLen = r.Length
+			cur.maxEntity = r.EntityID
+		} else if r.EntityID != cur.maxEntity && r.Length > cur.secondMaxLen {
+			cur.secondMaxLen = r.Length
+		}
+		topInBatch[k] = cur
+	}
+
 	for i := range records {
 		rec := &records[i]
 		minNotable := minNotableLength(rec.StreakType)
 
-		// 1. Поиск максимума клуба в загруженных сезонах (отмечаем только при достижении значимого порога)
+		// 1. Поиск максимума среди ЗАВЕРШЁННЫХ серий этого же клуба (не сравниваем с собственной вчерашней активной строкой)
 		var prevClubMax int
-		_ = pool.QueryRow(ctx, `
-			SELECT COALESCE(MAX(length), 0)
-			FROM analytics_streaks
-			WHERE entity_id = $1 AND streak_type = $2 AND scope = $3 AND id != $4;
-		`, rec.EntityID, rec.StreakType, rec.Scope, rec.ID).Scan(&prevClubMax)
+		if pool != nil {
+			_ = pool.QueryRow(ctx, `
+				SELECT COALESCE(MAX(length), 0)
+				FROM analytics_streaks
+				WHERE entity_id = $1 AND streak_type = $2 AND scope = $3 AND is_active = false;
+			`, rec.EntityID, rec.StreakType, rec.Scope).Scan(&prevClubMax)
+		}
 
 		rec.PrevClubRecord = prevClubMax
-		if rec.Length >= minNotable && rec.Length > prevClubMax && prevClubMax > 0 {
+		if rec.Length >= minNotable && prevClubMax > 0 && rec.Length > prevClubMax {
 			rec.IsRecordClub = true
 		}
 
-		// 2. Поиск максимума лиги в загруженных сезонах (отмечаем только при достижении значимого порога)
-		var prevLeagueMax int
-		_ = pool.QueryRow(ctx, `
-			SELECT COALESCE(MAX(length), 0)
-			FROM analytics_streaks
-			WHERE league_id = $1 AND streak_type = $2 AND scope = $3 AND id != $4;
-		`, rec.LeagueID, rec.StreakType, rec.Scope, rec.ID).Scan(&prevLeagueMax)
+		// 2. Поиск максимума лиги среди ДРУГИХ клубов (в текущем расчёте и в БД) + всех завершённых серий лиги
+		var dbOtherLeagueMax int
+		if pool != nil {
+			_ = pool.QueryRow(ctx, `
+				SELECT COALESCE(MAX(length), 0)
+				FROM analytics_streaks
+				WHERE league_id = $1 AND streak_type = $2 AND scope = $3
+				  AND (entity_id != $4 OR is_active = false);
+			`, rec.LeagueID, rec.StreakType, rec.Scope, rec.EntityID).Scan(&dbOtherLeagueMax)
+		}
 
-		rec.PrevLeagueRecord = prevLeagueMax
-		if rec.Length >= minNotable && rec.Length > prevLeagueMax && prevLeagueMax > 0 {
+		k := leagueKey{leagueID: rec.LeagueID, streakType: rec.StreakType, scope: rec.Scope}
+		batchOtherMax := topInBatch[k].maxLen
+		if topInBatch[k].maxEntity == rec.EntityID {
+			batchOtherMax = topInBatch[k].secondMaxLen
+		}
+		otherLeagueMax := dbOtherLeagueMax
+		if batchOtherMax > otherLeagueMax {
+			otherLeagueMax = batchOtherMax
+		}
+
+		rec.PrevLeagueRecord = otherLeagueMax
+		if rec.Length >= minNotable && rec.Length > otherLeagueMax {
 			rec.IsRecordLeague = true
 		}
 
-		// 3. Расчёт коэффициента интересности (Interest Score)
-		weight := 1.0
+		// 3. Расчёт коэффициента интересности (Interest Score):
+		// Позитивные достижения (победы, беспроигрышные и сухие серии) получают приоритетный вес над антирекордами (team_no_win).
+		isNeg := IsNegativeStreakType(rec.StreakType)
+		weight := 1.4
 		switch rec.StreakType {
 		case StreakTypeTeamWin, StreakTypeCoachWin:
-			weight = 3.0
+			weight = 3.2
 		case StreakTypeTeamUnbeaten, StreakTypeCoachUnbeaten:
-			weight = 2.0
+			weight = 2.2
 		case StreakTypePlayerGoal:
 			weight = 2.5
 		case StreakTypeTeamCleanSheet:
-			weight = 1.8
+			weight = 2.2
+		case StreakTypeTeamScoring:
+			weight = 1.4
+		case StreakTypeTeamNoWin:
+			weight = 0.85
 		}
 
 		score := float64(rec.Length) * weight
 		if rec.Scope == StreakScopeLeague {
 			score *= 1.2
 		}
-		if rec.IsRecordClub {
-			score += 15.0
-		}
-		if rec.IsRecordLeague {
-			score += 30.0
+		if isNeg {
+			if rec.IsRecordClub {
+				score += 4.0
+			}
+			if rec.IsRecordLeague {
+				score += 8.0
+			}
+		} else {
+			if rec.IsRecordClub {
+				score += 12.0
+			}
+			if rec.IsRecordLeague {
+				score += 24.0
+			}
 		}
 
 		rec.InterestScore = score

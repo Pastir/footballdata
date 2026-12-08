@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,6 +26,7 @@ const (
 	tgAPISendMessage        = "https://api.telegram.org/bot%s/sendMessage"
 	tgAPISendRichMessage    = "https://api.telegram.org/bot%s/sendRichMessage"
 	tgAPIEditMessageCaption = "https://api.telegram.org/bot%s/editMessageCaption"
+	tgAPIEditMessageMedia   = "https://api.telegram.org/bot%s/editMessageMedia"
 	httpTimeout             = 30 * time.Second
 )
 
@@ -597,6 +599,102 @@ func EditMessageCaption(
 			return nil
 		}
 		return fmt.Errorf("telegram editMessageCaption error: %s", tgResp.Description)
+	}
+
+	return nil
+}
+
+// EditMessagePhoto заменяет изображение и HTML-подпись уже опубликованного поста в Telegram-канале (editMessageMedia),
+// сохраняя ID сообщения, счётчик просмотров и привязанную ветку комментариев.
+func EditMessagePhoto(
+	ctx context.Context,
+	botToken, channelID string,
+	messageID int64,
+	caption, pngPath string,
+	keyboard *InlineKeyboardMarkup,
+) error {
+	f, err := os.Open(pngPath)
+	if err != nil {
+		return fmt.Errorf("open photo for editMessageMedia: %w", err)
+	}
+	defer f.Close()
+
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+
+	if err := w.WriteField("chat_id", channelID); err != nil {
+		return fmt.Errorf("write chat_id: %w", err)
+	}
+	if err := w.WriteField("message_id", strconv.FormatInt(messageID, 10)); err != nil {
+		return fmt.Errorf("write message_id: %w", err)
+	}
+
+	mediaObj := map[string]string{
+		"type":       "photo",
+		"media":      "attach://photo",
+		"caption":    truncateHTMLCaption(caption, 1024),
+		"parse_mode": "HTML",
+	}
+	mediaJSON, err := json.Marshal(mediaObj)
+	if err != nil {
+		return fmt.Errorf("marshal InputMediaPhoto: %w", err)
+	}
+	if err := w.WriteField("media", string(mediaJSON)); err != nil {
+		return fmt.Errorf("write media field: %w", err)
+	}
+
+	if keyboard != nil {
+		kbBytes, err := json.Marshal(keyboard)
+		if err != nil {
+			return fmt.Errorf("marshal keyboard: %w", err)
+		}
+		if err := w.WriteField("reply_markup", string(kbBytes)); err != nil {
+			return fmt.Errorf("write reply_markup: %w", err)
+		}
+	}
+
+	part, err := w.CreateFormFile("photo", filepath.Base(pngPath))
+	if err != nil {
+		return fmt.Errorf("create form file: %w", err)
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return fmt.Errorf("copy photo data: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("close multipart writer: %w", err)
+	}
+
+	url := fmt.Sprintf(tgAPIEditMessageMedia, botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
+	if err != nil {
+		return fmt.Errorf("new editMessageMedia request: %w", err)
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+
+	client := getTelegramClient(60 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("http post editMessageMedia: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read editMessageMedia response: %w", err)
+	}
+
+	var tgResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(respBytes, &tgResp); err != nil {
+		return fmt.Errorf("parse editMessageMedia response (status %d): %w", resp.StatusCode, err)
+	}
+	if !tgResp.OK {
+		if strings.Contains(strings.ToLower(tgResp.Description), "message is not modified") {
+			return nil
+		}
+		return fmt.Errorf("telegram editMessageMedia error: %s", tgResp.Description)
 	}
 
 	return nil

@@ -88,4 +88,34 @@ func TestGenerateFactHTMLPost(t *testing.T) {
 	if deepLink != expectedLink {
 		t.Errorf("expected deep link %s, got %s", expectedLink, deepLink)
 	}
+
+	// Проверка антирекорда (team_no_win): не должно быть «ЛУЧШАЯ СЕРИЯ», должен быть «АНТИРЕКОРД СЕЗОНА В ЛИГЕ»
+	noWinRec := analytics.StreakRecord{
+		ID:             99,
+		LeagueID:       384,
+		LeagueName:     "Serie A",
+		EntityName:     "Сассуоло",
+		StreakType:     analytics.StreakTypeTeamNoWin,
+		StreakTypeIcon: "📉",
+		Scope:          analytics.StreakScopeLeague,
+		ScopeName:      "В чемпионате",
+		Length:         10,
+		IsActive:       true,
+		IsRecordLeague: true,
+		Metrics: map[string]interface{}{
+			"goals_scored":   6,
+			"goals_conceded": 21,
+			"clean_sheets":   1,
+		},
+	}
+	noWinPost := copywriter.GenerateFactHTMLPost(noWinRec, copywriter.FactPostConfig{
+		LeagueName: "Serie A",
+		LeagueID:   384,
+	})
+	if strings.Contains(noWinPost, "ЛУЧШАЯ СЕРИЯ") || strings.Contains(noWinPost, "Лучший показатель") {
+		t.Errorf("negative no-win streak must not contain celebratory 'ЛУЧШАЯ СЕРИЯ' text, got:\n%s", noWinPost)
+	}
+	if !strings.Contains(noWinPost, "АНТИРЕКОРД СЕЗОНА В ЛИГЕ") {
+		t.Errorf("expected 'АНТИРЕКОРД СЕЗОНА В ЛИГЕ' for team_no_win league record, got:\n%s", noWinPost)
+	}
 }

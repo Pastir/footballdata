@@ -106,15 +106,27 @@ func BuildFactCardViewModel(rec analytics.StreakRecord) FactCardViewModel {
 		vm.HeroSubLabel = rec.StreakTypeName
 	}
 
-	// Бейджи топ-серий сезона (без ложных заявлений об исторических рекордах лиги)
-	if rec.IsRecordLeague {
-		vm.IsRecord = true
-		vm.RecordBadge = "🔥 ЛУЧШАЯ СЕРИЯ ЛИГИ"
-	} else if rec.IsRecordClub {
-		vm.IsRecord = true
-		vm.RecordBadge = "⭐ ЛУЧШАЯ СЕРИЯ КЛУБА"
-	} else if rec.Length >= 5 {
-		vm.RecordBadge = "🔥 ТОП СЕРИЯ СЕЗОНА"
+	// Бейджи топ-серий и антирекордов сезона (разделяем позитивные достижения и кризисные серии без побед)
+	if analytics.IsNegativeStreakType(rec.StreakType) {
+		if rec.IsRecordLeague {
+			vm.IsRecord = true
+			vm.RecordBadge = "⚠️ АНТИРЕКОРД СЕЗОНА В ЛИГЕ"
+		} else if rec.IsRecordClub {
+			vm.IsRecord = true
+			vm.RecordBadge = "📉 ХУДШАЯ СЕРИЯ КЛУБА"
+		} else if rec.Length >= 8 {
+			vm.RecordBadge = "📉 ЗАТЯЖНОЙ КРИЗИС СЕЗОНА"
+		}
+	} else {
+		if rec.IsRecordLeague {
+			vm.IsRecord = true
+			vm.RecordBadge = "🔥 ЛУЧШАЯ СЕРИЯ ЛИГИ"
+		} else if rec.IsRecordClub {
+			vm.IsRecord = true
+			vm.RecordBadge = "⭐ ЛУЧШАЯ СЕРИЯ КЛУБА"
+		} else if rec.Length >= 5 {
+			vm.RecordBadge = "🔥 ТОП СЕРИЯ СЕЗОНА"
+		}
 	}
 
 	// Тренер
