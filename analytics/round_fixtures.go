@@ -150,7 +150,7 @@ func GetNextRoundFixtures(ctx context.Context, pool *pgxpool.Pool, info *LeagueS
            , COALESCE(pss.standing_rule_id, psr.standing_rule_id) AS standing_rule_id
            , pty.name
            , COALESCE(pss.points, psr.points) AS points
-           , COALESCE(pss.played::text, psd.value) AS overall_matches
+           , COALESCE(pss.played, psd.value) AS overall_matches
     FROM form
     LEFT JOIN provider_season_standings AS pss ON (pss.season_id = form.season_id AND pss.participant_id = form.participant_id)
     LEFT JOIN provider_standings AS psr ON (psr.round_id = form.last_round_id AND psr.participant_id = form.participant_id)
@@ -553,6 +553,7 @@ LEFT JOIN LATERAL (
 ) odds ON TRUE
 WHERE pf.state_id IN (1, 13, 26)
   AND pf.starting_at BETWEEN $2::timestamp AND ($2::timestamp + INTERVAL '20 hours')
+  AND pr.name::int <> (cs.baseline_round_num + 1)
 ORDER BY pf.starting_at ASC, cs.league_id ASC;
 `
 
