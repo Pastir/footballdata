@@ -1145,8 +1145,11 @@ func dispatchRescheduledFixtures(ctx context.Context, taskData config.TaskData, 
 	b.WriteString(fmt.Sprintf("\n📊 <a href=\"%s\">Статистика команд, форма и H2H в Mini App</a>", miniAppURL))
 
 	postText := b.String()
+	richPayload := BuildRescheduledFixturesRichPayload(items, ranksByLeague)
+
 	if !taskData.GetPublish() {
-		fmt.Printf("\n=== [DRY-RUN] ВЫНЕСЕННЫЕ / ПЕРЕНЕСЁННЫЕ МАТЧИ ===\n%s\n=================================================\n", postText)
+		fmt.Printf("\n=== [DRY-RUN] ВЫНЕСЕННЫЕ / ПЕРЕНЕСЁННЫЕ МАТЧИ (Нативная таблица: %d блоков) ===\n%s\n=================================================\n",
+			len(richPayload.Blocks), postText)
 		return nil
 	}
 
@@ -1155,9 +1158,13 @@ func dispatchRescheduledFixtures(ctx context.Context, taskData config.TaskData, 
 		return fmt.Errorf("telegram configuration missing")
 	}
 
-	msgID, err := SendTextMessageWithKeyboardAndPreview(ctx, tg.BotToken, tg.ChannelID, postText, nil, &LinkPreviewOptions{IsDisabled: true})
+	msgID, err := SendRichMessage(ctx, tg.BotToken, tg.ChannelID, richPayload, nil)
 	if err != nil {
-		return fmt.Errorf("send rescheduled fixtures post: %w", err)
+		log.Warn("SendRichMessage failed for rescheduled fixtures, falling back to HTML text", zap.Error(err))
+		msgID, err = SendTextMessageWithKeyboardAndPreview(ctx, tg.BotToken, tg.ChannelID, postText, nil, &LinkPreviewOptions{IsDisabled: true})
+		if err != nil {
+			return fmt.Errorf("send rescheduled fixtures post: %w", err)
+		}
 	}
 
 	if storage != nil && dateKey > 0 {
@@ -1175,7 +1182,138 @@ func dispatchRescheduledFixtures(ctx context.Context, taskData config.TaskData, 
 		})
 	}
 
-	fmt.Printf("✅ Анонс вынесенных/перенесённых матчей опубликован (ID=%d)!\n", msgID)
+	fmt.Printf("✅ Анонс вынесенных/перенесённых матчей опубликован в табличном формате (ID=%d)!\n", msgID)
 	return nil
+}
+
+// BuildRescheduledFixturesRichPayload строит нативную таблицу Telegram (Bot API 10.1+)
+// для вынесенных и перенесённых матчей дня в едином стиле с расписанием тура (Время | Хозяева | : | Гости | 1 · X · 2).
+func BuildRescheduledFixturesRichPayload(
+	items []analytics.RescheduledFixtureItem,
+	ranksByLeague map[int]map[int64]int,
+) RichMessagePayload {
+	leagueMeta := map[int]struct {
+		name string
+		flag string
+	}{
+		8:   {name: "Премьер-лига", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿"},
+		564: {name: "Ла Лига", flag: "🇪🇸"},
+		384: {name: "Серия А", flag: "🇮🇹"},
+		82:  {name: "Бундеслига", flag: "🇩🇪"},
+		301: {name: "Лига 1", flag: "🇫🇷"},
+	}
+
+	type groupKey struct {
+		LeagueID   int
+		RoundID    int
+		RoundName  string
+		IsAdvanced bool
+	}
+	var orderedKeys []groupKey
+	grouped := make(map[groupKey][]analytics.RescheduledFixtureItem)
+	for _, it := range items {
+		k := groupKey{
+			LeagueID:   it.LeagueID,
+			RoundID:    it.RoundID,
+			RoundName:  it.RoundName,
+			IsAdvanced: it.IsAdvanced,
+		}
+		if _, exists := grouped[k]; !exists {
+			orderedKeys = append(orderedKeys, k)
+		}
+		grouped[k] = append(grouped[k], it)
+	}
+
+	var blocks []RichBlock
+	mainTitle := "⚡ ВЫНЕСЕННЫЕ И ПЕРЕНЕСЁННЫЕ МАТЧИ ДНЯ (UTC)"
+	if len(orderedKeys) == 1 {
+		g := orderedKeys[0]
+		lm := leagueMeta[g.LeagueID]
+		if g.IsAdvanced {
+			if len(grouped[g]) == 1 {
+				mainTitle = fmt.Sprintf("%s ⚡ %s: ВЫНЕСЕННЫЙ МАТЧ %s-ГО ТУРА (UTC)", lm.flag, strings.ToUpper(lm.name), g.RoundName)
+			} else {
+				mainTitle = fmt.Sprintf("%s ⚡ %s: ВЫНЕСЕННЫЕ МАТЧИ %s-ГО ТУРА (UTC)", lm.flag, strings.ToUpper(lm.name), g.RoundName)
+			}
+		} else {
+			if len(grouped[g]) == 1 {
+				mainTitle = fmt.Sprintf("%s 🗓 %s: ПЕРЕНЕСЁННЫЙ МАТЧ %s-ГО ТУРА (UTC)", lm.flag, strings.ToUpper(lm.name), g.RoundName)
+			} else {
+				mainTitle = fmt.Sprintf("%s 🗓 %s: ПЕРЕНЕСЁННЫЕ МАТЧИ %s-ГО ТУРА (UTC)", lm.flag, strings.ToUpper(lm.name), g.RoundName)
+			}
+		}
+	}
+
+	blocks = append(blocks, RichBlock{
+		Type: "heading",
+		Size: 3,
+		Text: mainTitle,
+	})
+
+	var cells [][]RichBlockTableCell
+	cells = append(cells, []RichBlockTableCell{
+		{Text: "Время", IsHeader: true, Align: "center"},
+		{Text: "Хозяева", IsHeader: true, Align: "right"},
+		{Text: "", IsHeader: true, Align: "center"},
+		{Text: "Гости", IsHeader: true, Align: "left"},
+		{Text: "1 · X · 2", IsHeader: true, Align: "center"},
+	})
+
+	for _, g := range orderedKeys {
+		lm := leagueMeta[g.LeagueID]
+		if lm.name == "" {
+			lm.name = "Чемпионат"
+		}
+		kindLabel := fmt.Sprintf("ПЕРЕНЕСЁННЫЕ · %s-Й ТУР", g.RoundName)
+		if g.IsAdvanced {
+			kindLabel = fmt.Sprintf("ВЫНЕСЕННЫЕ · %s-Й ТУР", g.RoundName)
+		}
+		cells = append(cells, []RichBlockTableCell{
+			{
+				Text:     fmt.Sprintf("%s %s · %s", lm.flag, strings.ToUpper(lm.name), kindLabel),
+				IsHeader: true,
+				Colspan:  5,
+				Align:    "left",
+			},
+		})
+
+		for _, m := range grouped[g] {
+			hLabel := m.TeamHomeName
+			if ranksByLeague != nil {
+				if r := ranksByLeague[m.LeagueID][m.TeamHomeID]; r > 0 {
+					hLabel = fmt.Sprintf("%s (#%d)", m.TeamHomeName, r)
+				}
+			}
+			aLabel := m.TeamAwayName
+			if ranksByLeague != nil {
+				if r := ranksByLeague[m.LeagueID][m.TeamAwayID]; r > 0 {
+					aLabel = fmt.Sprintf("%s (#%d)", m.TeamAwayName, r)
+				}
+			}
+
+			oddsStr := "-"
+			if m.OddsHome != "" && m.OddsDraw != "" && m.OddsAway != "" {
+				oddsStr = fmt.Sprintf("%s · %s · %s", m.OddsHome, m.OddsDraw, m.OddsAway)
+			}
+
+			cells = append(cells, []RichBlockTableCell{
+				{Text: m.FixtureStart.UTC().Format("15:04"), Align: "center"},
+				{Text: hLabel, Align: "right"},
+				{Text: ":", Align: "center"},
+				{Text: aLabel, Align: "left"},
+				{Text: oddsStr, Align: "center"},
+			})
+		}
+	}
+
+	blocks = append(blocks, RichBlock{
+		Type:       "table",
+		IsBordered: true,
+		IsStriped:  true,
+		IsCompact:  true,
+		Cells:      cells,
+	})
+
+	return RichMessagePayload{Blocks: blocks}
 }
 

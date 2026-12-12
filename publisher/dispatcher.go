@@ -1366,6 +1366,72 @@ func dispatchLeadersAlbum(ctx context.Context, taskData config.TaskData, log *za
 }
 
 // dispatchLeadersEuro формирует сводный пан-европейский топ бомбардиров и ассистентов (Вариант Б).
+// EuroScorerItem описывает строку игрока в сводном рейтинге «Золотая бутса Европы».
+type EuroScorerItem struct {
+	PlayerName  string
+	TeamCode    string
+	LeagueName  string
+	CountryFlag string
+	Goals       int
+	Assists     int
+}
+
+// BuildLeadersEuroRichPayload строит нативную таблицу Telegram (Bot API 10.1+)
+// для сводного рейтинга бомбардиров Топ-5 чемпионатов Европы («Золотая бутса»).
+func BuildLeadersEuroRichPayload(top10 []EuroScorerItem) RichMessagePayload {
+	var blocks []RichBlock
+
+	blocks = append(blocks, RichBlock{
+		Type: "heading",
+		Size: 3,
+		Text: "🇪🇺 ЗОЛОТАЯ БУТСА • ТОП БОМБАРДИРОВ ЕВРОПЫ",
+	})
+	blocks = append(blocks, RichBlock{
+		Type: "heading",
+		Size: 4,
+		Text: "⚽ СВОДНАЯ ТАБЛИЦА СНАЙПЕРОВ ТОП-5 ЛИГ",
+	})
+
+	var cells [][]RichBlockTableCell
+	cells = append(cells, []RichBlockTableCell{
+		{Text: "#", IsHeader: true, Align: "center"},
+		{Text: "Игрок", IsHeader: true, Align: "left"},
+		{Text: "Клуб", IsHeader: true, Align: "left"},
+		{Text: "Голы", IsHeader: true, Align: "center"},
+		{Text: "Пасы", IsHeader: true, Align: "center"},
+	})
+
+	for i, s := range top10 {
+		rankLabel := strconv.Itoa(i + 1)
+		switch i {
+		case 0:
+			rankLabel = "🥇"
+		case 1:
+			rankLabel = "🥈"
+		case 2:
+			rankLabel = "🥉"
+		}
+		clubLabel := strings.TrimSpace(fmt.Sprintf("%s %s", s.CountryFlag, s.TeamCode))
+		cells = append(cells, []RichBlockTableCell{
+			{Text: rankLabel, Align: "center", IsHeader: i < 3},
+			{Text: s.PlayerName, Align: "left"},
+			{Text: clubLabel, Align: "left"},
+			{Text: strconv.Itoa(s.Goals), Align: "center", IsHeader: true},
+			{Text: strconv.Itoa(s.Assists), Align: "center"},
+		})
+	}
+
+	blocks = append(blocks, RichBlock{
+		Type:       "table",
+		IsBordered: true,
+		IsStriped:  true,
+		IsCompact:  true,
+		Cells:      cells,
+	})
+
+	return RichMessagePayload{Blocks: blocks}
+}
+
 func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
 	pool := db.DBx.PGxPool
 	if pool == nil {
@@ -1383,16 +1449,7 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 		leagueMap[l.LeagueID] = l
 	}
 
-	type euroScorerItem struct {
-		PlayerName  string
-		TeamCode    string
-		LeagueName  string
-		CountryFlag string
-		Goals       int
-		Assists     int
-	}
-
-	var allScorers []euroScorerItem
+	var allScorers []EuroScorerItem
 
 	for _, lid := range targetLeagues {
 		lItem, exists := leagueMap[lid]
@@ -1412,7 +1469,7 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 		}
 
 		for _, p := range data.TopScorers {
-			allScorers = append(allScorers, euroScorerItem{
+			allScorers = append(allScorers, EuroScorerItem{
 				PlayerName:  p.PlayerName,
 				TeamCode:    p.TeamCode,
 				LeagueName:  lItem.DisplayName,
@@ -1436,7 +1493,7 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 	})
 
 	// Оставляем уникальных игроков топ-10
-	var top10Scorers []euroScorerItem
+	var top10Scorers []EuroScorerItem
 	seen := make(map[string]bool)
 	for _, s := range allScorers {
 		if !seen[s.PlayerName] {
@@ -1479,9 +1536,10 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 	b.WriteString(fmt.Sprintf("<a href=\"https://t.me/%s/%s?startapp=all_leaders\">Все лидеры Европы</a>", botUser, shortName))
 
 	postText := b.String()
+	richPayload := BuildLeadersEuroRichPayload(top10Scorers)
 
 	if !taskData.GetPublish() {
-		fmt.Printf("\n=== [Dry Run] Сводный топ Европы (Вариант Б) ===\n%s\n\n", postText)
+		fmt.Printf("\n=== [Dry Run] Сводный топ Европы (Нативная таблица: %d блоков) ===\n%s\n\n", len(richPayload.Blocks), postText)
 		return nil
 	}
 
@@ -1494,12 +1552,16 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 	defer cancel()
 
 	var keyboard *InlineKeyboardMarkup = nil
-	msgID, err := SendTextMessageWithKeyboardAndPreview(pubCtx, tg.BotToken, tg.ChannelID, postText, keyboard, &LinkPreviewOptions{IsDisabled: true})
+	msgID, err := SendRichMessage(pubCtx, tg.BotToken, tg.ChannelID, richPayload, keyboard)
 	if err != nil {
-		return fmt.Errorf("SendTextMessage failed: %w", err)
+		log.Warn("SendRichMessage failed for leadersEuro, falling back to HTML text", zap.Error(err))
+		msgID, err = SendTextMessageWithKeyboardAndPreview(pubCtx, tg.BotToken, tg.ChannelID, postText, keyboard, &LinkPreviewOptions{IsDisabled: true})
+		if err != nil {
+			return fmt.Errorf("SendTextMessage failed: %w", err)
+		}
 	}
 
-	fmt.Printf("✅ Сводный топ бомбардиров Европы опубликован (Message ID: %d)!\n", msgID)
+	fmt.Printf("✅ Сводный топ бомбардиров Европы опубликован в табличном формате (Message ID: %d)!\n", msgID)
 	return nil
 }
 
@@ -1736,8 +1798,218 @@ func loadRecentPublishedFactsHistory(ctx context.Context, pool *pgxpool.Pool, ch
 	return history
 }
 
+// BuildFactRichPayload строит нативную таблицу Telegram (Bot API 10.1+) для рубрики «Факты и серии»:
+// заголовок серии + 4-колоночная таблица хронологии матчей + 2-колоночная сводка статистики.
+func BuildFactRichPayload(rec analytics.StreakRecord) RichMessagePayload {
+	var blocks []RichBlock
+
+	_, flag := analytics.GetLeagueNameAndFlag(rec.LeagueID)
+	icon := rec.StreakTypeIcon
+	if icon == "" {
+		icon = "🔥"
+	}
+
+	var titleText string
+	switch rec.StreakType {
+	case analytics.StreakTypeTeamWin, analytics.StreakTypeCoachWin:
+		titleText = fmt.Sprintf("%d ПОБЕД ПОДРЯД", rec.Length)
+	case analytics.StreakTypeTeamUnbeaten, analytics.StreakTypeCoachUnbeaten:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ БЕЗ ПОРАЖЕНИЙ", rec.Length)
+	case analytics.StreakTypeTeamNoWin:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ БЕЗ ПОБЕД", rec.Length)
+	case analytics.StreakTypeTeamScoring:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ С ЗАБИТЫМИ ГОЛАМИ", rec.Length)
+	case analytics.StreakTypeTeamCleanSheet:
+		titleText = fmt.Sprintf("%d СУХИХ МАТЧЕЙ ПОДРЯД", rec.Length)
+	default:
+		titleText = fmt.Sprintf("СЕРИЯ: %d МАТЧЕЙ", rec.Length)
+	}
+
+	heading := strings.TrimSpace(fmt.Sprintf("%s %s %s: %s", flag, icon, strings.ToUpper(rec.EntityName), titleText))
+	blocks = append(blocks, RichBlock{
+		Type: "heading",
+		Size: 3,
+		Text: heading,
+	})
+
+	scopeName := rec.ScopeName
+	if scopeName == "" {
+		scopeName = "В чемпионате"
+	}
+	subHeading := fmt.Sprintf("🏆 %s · %s", strings.ToUpper(rec.LeagueName), strings.ToUpper(scopeName))
+	if rec.LeagueName == "" {
+		subHeading = fmt.Sprintf("🏆 %s", strings.ToUpper(scopeName))
+	}
+	blocks = append(blocks, RichBlock{
+		Type: "heading",
+		Size: 4,
+		Text: subHeading,
+	})
+
+	// Таблица 1: Хронология последних матчей серии (до 7 матчей)
+	if len(rec.FixturesHistory) > 0 {
+		history := rec.FixturesHistory
+		startIdx := 0
+		if len(history) > 7 {
+			startIdx = len(history) - 7
+		}
+
+		var matchCells [][]RichBlockTableCell
+		matchCells = append(matchCells, []RichBlockTableCell{
+			{Text: "Дата", IsHeader: true, Align: "center"},
+			{Text: "Соперник", IsHeader: true, Align: "left"},
+			{Text: "Счёт", IsHeader: true, Align: "center"},
+			{Text: "Итог", IsHeader: true, Align: "center"},
+		})
+
+		for i := startIdx; i < len(history); i++ {
+			h := history[i]
+			venue := "Д"
+			if !h.IsHome {
+				venue = "Г"
+			}
+			resEmoji := "🟢"
+			if h.Result == "D" {
+				resEmoji = "🟡"
+			} else if h.Result == "L" {
+				resEmoji = "🔴"
+			}
+
+			matchCells = append(matchCells, []RichBlockTableCell{
+				{Text: h.DateStr, Align: "center"},
+				{Text: fmt.Sprintf("%s (%s)", h.OpponentName, venue), Align: "left"},
+				{Text: fmt.Sprintf("%d:%d", h.TeamGoals, h.OpponentGoals), Align: "center", IsHeader: true},
+				{Text: resEmoji, Align: "center"},
+			})
+		}
+
+		blocks = append(blocks, RichBlock{
+			Type:       "table",
+			IsBordered: true,
+			IsStriped:  true,
+			IsCompact:  true,
+			Cells:      matchCells,
+		})
+	}
+
+	// Таблица 2: Сводная статистика серии
+	scored := 0
+	conceded := 0
+	cleanSheets := 0
+	if val, ok := rec.Metrics["goals_scored"].(float64); ok {
+		scored = int(val)
+	} else if val, ok := rec.Metrics["goals_scored"].(int); ok {
+		scored = val
+	}
+	if val, ok := rec.Metrics["goals_conceded"].(float64); ok {
+		conceded = int(val)
+	} else if val, ok := rec.Metrics["goals_conceded"].(int); ok {
+		conceded = val
+	}
+	if val, ok := rec.Metrics["clean_sheets"].(float64); ok {
+		cleanSheets = int(val)
+	} else if val, ok := rec.Metrics["clean_sheets"].(int); ok {
+		cleanSheets = val
+	}
+
+	avgScored := 0.0
+	avgConceded := 0.0
+	if rec.Length > 0 {
+		avgScored = float64(scored) / float64(rec.Length)
+		avgConceded = float64(conceded) / float64(rec.Length)
+	}
+
+	var statsCells [][]RichBlockTableCell
+	if analytics.IsNegativeStreakType(rec.StreakType) {
+		if rec.IsRecordLeague {
+			statsCells = append(statsCells, []RichBlockTableCell{
+				{Text: "Статус в лиге", Align: "left", IsHeader: true},
+				{Text: "⚠️ АНТИРЕКОРД СЕЗОНА", Align: "center", IsHeader: true},
+			})
+		} else if rec.IsRecordClub {
+			statsCells = append(statsCells, []RichBlockTableCell{
+				{Text: "Статус в клубе", Align: "left", IsHeader: true},
+				{Text: "📉 ХУДШАЯ СЕРИЯ СЕЗОНА", Align: "center", IsHeader: true},
+			})
+		}
+	} else {
+		if rec.IsRecordLeague {
+			statsCells = append(statsCells, []RichBlockTableCell{
+				{Text: "Статус в лиге", Align: "left", IsHeader: true},
+				{Text: "🔥 ЛУЧШАЯ СЕРИЯ СЕЗОНА", Align: "center", IsHeader: true},
+			})
+		} else if rec.IsRecordClub {
+			statsCells = append(statsCells, []RichBlockTableCell{
+				{Text: "Статус в клубе", Align: "left", IsHeader: true},
+				{Text: "⭐ ЛУЧШАЯ СЕРИЯ КЛУБА", Align: "center", IsHeader: true},
+			})
+		}
+	}
+
+	if rec.CoachName != "" {
+		statsCells = append(statsCells, []RichBlockTableCell{
+			{Text: "Главный тренер", Align: "left"},
+			{Text: rec.CoachName, Align: "center"},
+		})
+	}
+	statsCells = append(statsCells, []RichBlockTableCell{
+		{Text: "Забито голов", Align: "left"},
+		{Text: fmt.Sprintf("%d (в ср. %.1f)", scored, avgScored), Align: "center"},
+	})
+	statsCells = append(statsCells, []RichBlockTableCell{
+		{Text: "Пропущено", Align: "left"},
+		{Text: fmt.Sprintf("%d (в ср. %.1f)", conceded, avgConceded), Align: "center"},
+	})
+	statsCells = append(statsCells, []RichBlockTableCell{
+		{Text: "«Сухих» матчей", Align: "left"},
+		{Text: fmt.Sprintf("%d из %d", cleanSheets, rec.Length), Align: "center"},
+	})
+	if rec.StreakType == analytics.StreakTypeTeamWin || rec.StreakType == analytics.StreakTypeCoachWin {
+		maxPts := rec.Length * 3
+		statsCells = append(statsCells, []RichBlockTableCell{
+			{Text: "Набрано очков", Align: "left", IsHeader: true},
+			{Text: fmt.Sprintf("%d из %d (100%%)", maxPts, maxPts), Align: "center", IsHeader: true},
+		})
+	}
+
+	blocks = append(blocks, RichBlock{
+		Type:       "table",
+		IsBordered: true,
+		IsStriped:  true,
+		IsCompact:  true,
+		Cells:      statsCells,
+	})
+
+	return RichMessagePayload{Blocks: blocks}
+}
+
+func buildFactShortPosterCaption(rec analytics.StreakRecord) string {
+	_, flag := analytics.GetLeagueNameAndFlag(rec.LeagueID)
+	icon := rec.StreakTypeIcon
+	if icon == "" {
+		icon = "🔥"
+	}
+	var titleText string
+	switch rec.StreakType {
+	case analytics.StreakTypeTeamWin, analytics.StreakTypeCoachWin:
+		titleText = fmt.Sprintf("%d ПОБЕД ПОДРЯД", rec.Length)
+	case analytics.StreakTypeTeamUnbeaten, analytics.StreakTypeCoachUnbeaten:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ БЕЗ ПОРАЖЕНИЙ", rec.Length)
+	case analytics.StreakTypeTeamNoWin:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ БЕЗ ПОБЕД", rec.Length)
+	case analytics.StreakTypeTeamScoring:
+		titleText = fmt.Sprintf("%d МАТЧЕЙ С ЗАБИТЫМИ ГОЛАМИ", rec.Length)
+	case analytics.StreakTypeTeamCleanSheet:
+		titleText = fmt.Sprintf("%d СУХИХ МАТЧЕЙ ПОДРЯД", rec.Length)
+	default:
+		titleText = fmt.Sprintf("СЕРИЯ: %d МАТЧЕЙ", rec.Length)
+	}
+	return fmt.Sprintf("%s %s <b>%s: %s</b>\n⬇️ <i>Хронология матчей и статистика серии — в таблице ниже.</i>",
+		flag, icon, strings.ToUpper(rec.EntityName), titleText)
+}
+
 // dispatchFacts всегда актуализирует расчёт серий по всем активным лигам (active = true),
-// выбирает лучшую неопубликованную живую серию (или продолжение серии, если новых нет) и публикует карточку 1200x1200px.
+// выбирает лучшую неопубликованную живую серию и публикует постер 1200x1200px + нативную таблицу (единый стиль канала).
 func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
 	pool := db.DBx.PGxPool
 	if pool == nil {
@@ -1839,10 +2111,14 @@ func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logge
 
 	postText := copywriter.GenerateFactHTMLPost(topStreak, postCfg)
 	postText = fmt.Sprintf("%s\n\n<a href=\"%s\">Все серии</a> · <a href=\"%s\">Турнирная таблица</a>", postText, streakURL, tableURL)
+	richPayload := BuildFactRichPayload(topStreak)
+	shortCaption := buildFactShortPosterCaption(topStreak)
+	style := strings.ToLower(strings.TrimSpace(taskData.GetStyle()))
 
 	// 4. Dry-run режим
 	if !taskData.GetPublish() {
-		fmt.Printf("\n=== [Dry Run] Текст карточки фактов & серий (%s) ===\n\n%s\n\n", topStreak.EntityName, postText)
+		fmt.Printf("\n=== [Dry Run] Факты & серии (%s, стиль: %s, Нативная таблица: %d блоков) ===\n\n%s\n\n",
+			topStreak.EntityName, style, len(richPayload.Blocks), postText)
 		fmt.Printf("🖼 Инфографика сохранена: %s (1200x1200px)\n", outputPath)
 		return nil
 	}
@@ -1863,18 +2139,47 @@ func dispatchFacts(ctx context.Context, taskData config.TaskData, log *zap.Logge
 
 	var keyboard *InlineKeyboardMarkup = nil
 
-	pubCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	pubCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	log.Info("publishing fact card to telegram",
 		zap.String("channel", tg.ChannelID),
 		zap.String("entity", topStreak.EntityName),
 		zap.Int("length", topStreak.Length),
+		zap.String("style", style),
 	)
 
-	msgID, err := SendPhotoWithKeyboard(pubCtx, tg.BotToken, tg.ChannelID, postText, outputPath, keyboard)
-	if err != nil {
-		return fmt.Errorf("SendPhotoWithKeyboard: %w", err)
+	var msgID int64
+	switch style {
+	case "card":
+		// Классический режим: 1 сообщение (PNG + длинная HTML-подпись)
+		id, err := SendPhotoWithKeyboard(pubCtx, tg.BotToken, tg.ChannelID, postText, outputPath, keyboard)
+		if err != nil {
+			return fmt.Errorf("SendPhotoWithKeyboard: %w", err)
+		}
+		msgID = id
+	case "table":
+		// Чисто табличный режим без PNG-постера
+		id, err := SendRichMessage(pubCtx, tg.BotToken, tg.ChannelID, richPayload, keyboard)
+		if err != nil {
+			return fmt.Errorf("SendRichMessage facts: %w", err)
+		}
+		msgID = id
+	default:
+		// Единый боевой стиль канала (как roundResults): постер 1200x1200 с лаконичной подписью + нативная таблица следом
+		photoID, err := SendPhotoWithKeyboard(pubCtx, tg.BotToken, tg.ChannelID, shortCaption, outputPath, keyboard)
+		if err != nil {
+			return fmt.Errorf("SendPhotoWithKeyboard (fact poster): %w", err)
+		}
+		msgID = photoID
+
+		tableID, rErr := SendRichMessage(pubCtx, tg.BotToken, tg.ChannelID, richPayload, keyboard)
+		if rErr != nil {
+			log.Warn("SendRichMessage failed for facts table, falling back to HTML text", zap.Error(rErr))
+			_, _ = SendTextMessageWithKeyboardAndPreview(pubCtx, tg.BotToken, tg.ChannelID, postText, keyboard, &LinkPreviewOptions{IsDisabled: true})
+		} else {
+			fmt.Printf("✅ Нативная таблица серии опубликована следом (Message ID: %d)!\n", tableID)
+		}
 	}
 
 	log.Info("fact card published successfully",
