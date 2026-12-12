@@ -27,6 +27,7 @@ const (
 	tgAPISendRichMessage    = "https://api.telegram.org/bot%s/sendRichMessage"
 	tgAPIEditMessageCaption = "https://api.telegram.org/bot%s/editMessageCaption"
 	tgAPIEditMessageMedia   = "https://api.telegram.org/bot%s/editMessageMedia"
+	tgAPIDeleteMessage      = "https://api.telegram.org/bot%s/deleteMessage"
 	httpTimeout             = 30 * time.Second
 )
 
@@ -697,6 +698,52 @@ func EditMessagePhoto(
 		return fmt.Errorf("telegram editMessageMedia error: %s", tgResp.Description)
 	}
 
+	return nil
+}
+
+// DeleteMessage удаляет сообщение в Telegram-канале по его message_id (deleteMessage).
+func DeleteMessage(ctx context.Context, botToken, channelID string, messageID int64) error {
+	reqBody := map[string]interface{}{
+		"chat_id":    channelID,
+		"message_id": messageID,
+	}
+	jsonBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return fmt.Errorf("marshal deleteMessage body: %w", err)
+	}
+
+	url := fmt.Sprintf(tgAPIDeleteMessage, botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
+	if err != nil {
+		return fmt.Errorf("new deleteMessage request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := getTelegramClient(httpTimeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("http post deleteMessage: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read deleteMessage response: %w", err)
+	}
+
+	var tgResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(respBytes, &tgResp); err != nil {
+		return fmt.Errorf("parse deleteMessage response (status %d): %w", resp.StatusCode, err)
+	}
+	if !tgResp.OK {
+		if strings.Contains(strings.ToLower(tgResp.Description), "message to delete not found") {
+			return nil
+		}
+		return fmt.Errorf("telegram deleteMessage error: %s", tgResp.Description)
+	}
 	return nil
 }
 

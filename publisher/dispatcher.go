@@ -94,6 +94,8 @@ func Dispatch(ctx context.Context, taskData config.TaskData) error {
 		return dispatchRescheduledFixtures(ctx, taskData, log)
 	case "settleBets", "expressResult", "expressResults", "settlement":
 		return dispatchExpressSettlement(ctx, taskData, log)
+	case "deleteMessages", "deleteMessage":
+		return dispatchDeleteMessages(ctx, taskData, log)
 	default:
 		return fmt.Errorf("unsupported -type '%s'. Valid types: table, roundFixtures, schedule5Leagues, roundResults, express, previewMatch, roundDigest, leaders, facts, recalculateStreaks, catalog, syncAll, banter", pubType)
 	}
@@ -1376,6 +1378,15 @@ type EuroScorerItem struct {
 	Assists     int
 }
 
+func shortenPlayerName(name string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(name, "\u00a0", " "))
+	parts := strings.Fields(clean)
+	if len(parts) >= 3 && len([]rune(clean)) > 20 {
+		return parts[0] + " " + parts[1]
+	}
+	return clean
+}
+
 // BuildLeadersEuroRichPayload строит нативную таблицу Telegram (Bot API 10.1+)
 // для сводного рейтинга бомбардиров Топ-5 чемпионатов Европы («Золотая бутса»).
 func BuildLeadersEuroRichPayload(top10 []EuroScorerItem) RichMessagePayload {
@@ -1414,7 +1425,7 @@ func BuildLeadersEuroRichPayload(top10 []EuroScorerItem) RichMessagePayload {
 		clubLabel := strings.TrimSpace(fmt.Sprintf("%s %s", s.CountryFlag, s.TeamCode))
 		cells = append(cells, []RichBlockTableCell{
 			{Text: rankLabel, Align: "center", IsHeader: i < 3},
-			{Text: s.PlayerName, Align: "left"},
+			{Text: shortenPlayerName(s.PlayerName), Align: "left"},
 			{Text: clubLabel, Align: "left"},
 			{Text: strconv.Itoa(s.Goals), Align: "center", IsHeader: true},
 			{Text: strconv.Itoa(s.Assists), Align: "center"},
@@ -1562,6 +1573,46 @@ func dispatchLeadersEuro(ctx context.Context, taskData config.TaskData, log *zap
 	}
 
 	fmt.Printf("✅ Сводный топ бомбардиров Европы опубликован в табличном формате (Message ID: %d)!\n", msgID)
+	return nil
+}
+
+// dispatchDeleteMessages удаляет указанные через -fixturesId (через запятую) message_id в Telegram-канале
+// и переводит соответствующие записи в telegram_publications в статус 'cancelled'.
+func dispatchDeleteMessages(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
+	rawIDs := strings.TrimSpace(taskData.GetFixtureId())
+	if rawIDs == "" {
+		return fmt.Errorf("pass comma-separated Telegram message IDs via -fixturesId (e.g. -fixturesId 387,403,405)")
+	}
+
+	tg := config.Config.TG
+	if taskData.GetPublish() && (tg == nil || tg.BotToken == "" || tg.ChannelID == "") {
+		return fmt.Errorf("telegram configuration missing")
+	}
+
+	pool := db.DBx.PGxPool
+	for _, part := range strings.Split(rawIDs, ",") {
+		idStr := strings.TrimSpace(part)
+		if idStr == "" {
+			continue
+		}
+		msgID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || msgID <= 0 {
+			continue
+		}
+		if !taskData.GetPublish() {
+			fmt.Printf("ℹ️ [Dry Run] Удаление Message ID %d пропущено (-publish=false)\n", msgID)
+			continue
+		}
+		if err := DeleteMessage(ctx, tg.BotToken, tg.ChannelID, msgID); err != nil {
+			log.Warn("failed to delete telegram message", zap.Int64("message_id", msgID), zap.Error(err))
+			fmt.Printf("⚠️ Не удалось удалить Message ID %d: %v\n", msgID, err)
+		} else {
+			fmt.Printf("🗑️ Сообщение Message ID %d удалено из Telegram\n", msgID)
+		}
+		if pool != nil {
+			_, _ = pool.Exec(ctx, "UPDATE telegram_publications SET status = 'cancelled', updated_at = NOW() WHERE message_id = $1", msgID)
+		}
+	}
 	return nil
 }
 
