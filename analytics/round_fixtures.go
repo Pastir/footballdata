@@ -508,7 +508,7 @@ window_rounds AS (
            COUNT(*) AS matches_in_window
     FROM provider_fixtures pf
     JOIN cur_seasons cs ON cs.season_id = pf.season_id
-    WHERE pf.starting_at BETWEEN ($2::timestamp - INTERVAL '36 hours') AND ($2::timestamp + INTERVAL '36 hours')
+    WHERE pf.starting_at BETWEEN ($2::timestamp - INTERVAL '72 hours') AND ($2::timestamp + INTERVAL '72 hours')
       AND pf.state_id NOT IN (10, 11, 12, 15)
     GROUP BY pf.round_id
     HAVING COUNT(*) BETWEEN 1 AND 4
