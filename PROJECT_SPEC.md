@@ -815,6 +815,8 @@ go run main.go -conf config.yaml -task upsertExpectedFixtures -startDate YYYY-MM
 - [x] **Ежедневный расчёт итогов**: `SettleBets -publish true` переведён на ежедневный запуск (`07:30 UTC`).
 - [x] **Травмы и дисквалификации (`db/migrations/010_create_provider_sidelined.sql`, `api/handlers/sidelined.go`)**: добавлены таблицы `provider_sidelined` и `provider_fixtures_sidelined`, хендлеры и 3 эндпоинта в `provider_endpoints` (`upsertFixturesSidelinedBetweenDate`, `upsertTeamSidelinedHistory`, `upsertTeamSidelined`).
 - [x] **Мультирыночные коэффициенты (`db/migrations/011_enable_multimarket_odds.sql`)**: расширен фильтр `upsertOdds` в `provider_endpoints` с `markets:1` до `markets:1,2,14,80,4` (`1X2`, `Double Chance`, `BTTS`, `Goals Over/Under`, `Match Goals`).
+- [x] **100% реальные кэфы в Смарт-Экспрессе и кадровый фактор `sidelined` в 1X2 (`analytics/express_builder.go`, `analytics/express_1x2.go`)**: `BuildSmartExpressFromContexts` переведён на реальные котировки `provider_odds` (`market_id IN (2, 14, 80)` без расчётных Пуассон-кэфов); в 8-факторную модель `1X2` подключён учёт вылетевших игроков основы из `provider_fixtures_sidelined` + `provider_lineups` (Veto при потере `>= 3` игроков основы у фаворита, штраф/бонус к `Score`).
+- [x] **Страховочный ежедневный крон xG (`upsertExpectedFixtures`)**: в дополнение к `LivePoller` (`fdl-api`, 100% покрытие `702/702` матчей сезона `2026/2027`) добавлен ежедневный крон `30 5 * * *` на вчера–сегодня.
 
 
 

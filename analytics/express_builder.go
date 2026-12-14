@@ -31,6 +31,11 @@ type ExpressCandidateMatch struct {
 	OddsHome        float64   `json:"odds_home"`
 	OddsDraw        float64   `json:"odds_draw"`
 	OddsAway        float64   `json:"odds_away"`
+	Odds1X          float64   `json:"odds_1x"`
+	OddsX2          float64   `json:"odds_x2"`
+	OddsOver25      float64   `json:"odds_over_25"`
+	OddsUnder25     float64   `json:"odds_under_25"`
+	OddsBTTSYes     float64   `json:"odds_btts_yes"`
 	HomeFormRank    int       `json:"home_form_rank"`
 	AwayFormRank    int       `json:"away_form_rank"`
 	HomeRecentGoals float64   `json:"home_recent_goals"`
@@ -151,12 +156,15 @@ func BuildSmartExpressFromContexts(contexts []Match1X2Context) (*SmartExpressPla
 			continue
 		}
 
-		// 2. Двойной шанс 1X (реальный расчёт из 1X2 + проверка непобедимости дома)
-		if m.OddsHome >= 1.75 && m.OddsHome <= 2.60 && m.OddsDraw > 1.0 && hHome.Matches >= 3 && aAway.Matches >= 3 {
-			odds1X := math.Round((1.0/(1.0/m.OddsHome+1.0/m.OddsDraw))*0.96*100) / 100
+		// 2. Двойной шанс 1X (100% реальный кэф из provider_odds market_id=2; расчётный fallback только если в БД нет market_id=2)
+		if hHome.Matches >= 3 && aAway.Matches >= 3 {
+			odds1X := m.Odds1X
+			if odds1X <= 1.0 && m.OddsHome >= 1.75 && m.OddsHome <= 2.60 && m.OddsDraw > 1.0 {
+				odds1X = math.Round((1.0/(1.0/m.OddsHome+1.0/m.OddsDraw))*0.96*100) / 100
+			}
 			homeUnbeatRate := float64(hHome.Wins+hHome.Draws) / float64(hHome.Matches)
 			awayNoWinRate := float64(aAway.Draws+aAway.Losses) / float64(aAway.Matches)
-			if odds1X >= 1.22 && odds1X <= 1.58 && homeUnbeatRate >= 0.80 && awayNoWinRate >= 0.60 && hAll.ConsecLosses < 2 {
+			if odds1X >= 1.22 && odds1X <= 1.60 && homeUnbeatRate >= 0.80 && awayNoWinRate >= 0.60 && hAll.ConsecLosses < 2 {
 				score := math.Round((homeUnbeatRate*45.0+awayNoWinRate*35.0+strengthNorm(hAll)*20.0)*10) / 10
 				if score >= 72.0 {
 					options = append(options, ExpressSelectionOption{
@@ -172,12 +180,15 @@ func BuildSmartExpressFromContexts(contexts []Match1X2Context) (*SmartExpressPla
 			}
 		}
 
-		// 3. Двойной шанс X2 (реальный расчёт из 1X2 + проверка стабильности на выезде)
-		if m.OddsAway >= 1.75 && m.OddsAway <= 2.55 && m.OddsDraw > 1.0 && aAway.Matches >= 3 && hHome.Matches >= 3 {
-			oddsX2 := math.Round((1.0/(1.0/m.OddsAway+1.0/m.OddsDraw))*0.96*100) / 100
+		// 3. Двойной шанс X2 (100% реальный кэф из provider_odds market_id=2; расчётный fallback только если в БД нет market_id=2)
+		if aAway.Matches >= 3 && hHome.Matches >= 3 {
+			oddsX2 := m.OddsX2
+			if oddsX2 <= 1.0 && m.OddsAway >= 1.75 && m.OddsAway <= 2.55 && m.OddsDraw > 1.0 {
+				oddsX2 = math.Round((1.0/(1.0/m.OddsAway+1.0/m.OddsDraw))*0.96*100) / 100
+			}
 			awayUnbeatRate := float64(aAway.Wins+aAway.Draws) / float64(aAway.Matches)
 			homeNoWinRate := float64(hHome.Draws+hHome.Losses) / float64(hHome.Matches)
-			if oddsX2 >= 1.22 && oddsX2 <= 1.58 && awayUnbeatRate >= 0.80 && homeNoWinRate >= 0.60 && aAll.ConsecLosses < 2 {
+			if oddsX2 >= 1.22 && oddsX2 <= 1.60 && awayUnbeatRate >= 0.80 && homeNoWinRate >= 0.60 && aAll.ConsecLosses < 2 {
 				score := math.Round((awayUnbeatRate*45.0+homeNoWinRate*35.0+strengthNorm(aAll)*20.0)*10) / 10
 				if score >= 72.0 {
 					options = append(options, ExpressSelectionOption{
@@ -206,24 +217,24 @@ func BuildSmartExpressFromContexts(contexts []Match1X2Context) (*SmartExpressPla
 		lambdaAway := (float64(aSlice.GoalsFor)/float64(aSlice.Matches) + float64(hSlice.GoalsAgainst)/float64(hSlice.Matches)) / 2.0
 		lambdaTotal := lambdaHome + lambdaAway
 
-		// 4. Тотал больше 2.5 — строго по реальным голам и частоте ТБ 2.5 в последних 10 матчах команд
+		// 4. Тотал больше 2.5 — СТРОГО по реальному кэфу букмекера (provider_odds market_id=80) и реальной статистике голов
 		over25Hits, totalChecked := countOver25(mc.HomeLast5All, mc.AwayLast5All)
 		over25Rate := 0.0
 		if totalChecked > 0 {
 			over25Rate = float64(over25Hits) / float64(totalChecked)
 		}
-		if lambdaTotal >= 3.10 && over25Rate >= 0.65 && totalChecked >= 8 {
+		if m.OddsOver25 >= 1.35 && m.OddsOver25 <= 2.05 && lambdaTotal >= 3.05 && over25Rate >= 0.60 && totalChecked >= 8 {
 			pOver25 := poissonOver25(lambdaTotal)
 			if pOver25 >= 0.52 {
-				fairOdds := clamp(math.Round((0.94/pOver25)*100)/100, 1.45, 1.95)
-				score := math.Round((clamp((lambdaTotal-2.5)/1.5, 0, 1)*45.0+over25Rate*55.0)*10) / 10
-				if score >= 74.0 {
+				valueBonus := clamp((pOver25-(1.0/m.OddsOver25))*40.0, -5.0, 8.0)
+				score := math.Round(clamp(clamp((lambdaTotal-2.5)/1.5, 0, 1)*45.0+over25Rate*50.0+valueBonus, 0, 100)*10) / 10
+				if score >= 72.0 {
 					options = append(options, ExpressSelectionOption{
 						Match:      m,
 						MarketKey:  prediction.MarketKeyOverUnder,
 						MarketName: "Тотал голов",
 						Selection:  "Over 2.5",
-						Odds:       fairOdds,
+						Odds:       m.OddsOver25,
 						Reason:     fmt.Sprintf("Ожидаемые голы %.2f · ТБ 2.5 прошёл в %d из %d последних матчей команд", lambdaTotal, over25Hits, totalChecked),
 						Score:      score,
 					})
@@ -231,25 +242,26 @@ func BuildSmartExpressFromContexts(contexts []Match1X2Context) (*SmartExpressPla
 			}
 		}
 
-		// 5. Обе забьют — Да (BTTS Yes) — строго если обе команды регулярно забивают И пропускают
+		// 5. Обе забьют — Да (BTTS Yes) — СТРОГО по реальному кэфу букмекера (provider_odds market_id=14)
 		hScored, hConceded := countScoredConceded(mc.HomeLast5All, m.HomeTeamID)
 		aScored, aConceded := countScoredConceded(mc.AwayLast5All, m.AwayTeamID)
-		if hAll.Matches >= 4 && aAll.Matches >= 4 &&
+		if m.OddsBTTSYes >= 1.40 && m.OddsBTTSYes <= 2.05 &&
+			hAll.Matches >= 4 && aAll.Matches >= 4 &&
 			hScored >= hAll.Matches-1 && aScored >= aAll.Matches-1 &&
 			hConceded >= 3 && aConceded >= 3 &&
 			lambdaHome >= 1.20 && lambdaAway >= 1.15 {
 			pBTTS := (1.0 - math.Exp(-lambdaHome)) * (1.0 - math.Exp(-lambdaAway))
 			if pBTTS >= 0.50 {
-				fairOdds := clamp(math.Round((0.94/pBTTS)*100)/100, 1.50, 1.95)
 				bttsRate := float64(hScored+aScored+hConceded+aConceded) / float64(2*(hAll.Matches+aAll.Matches))
-				score := math.Round((pBTTS*45.0+bttsRate*55.0)*10) / 10
-				if score >= 74.0 {
+				valueBonus := clamp((pBTTS-(1.0/m.OddsBTTSYes))*40.0, -5.0, 8.0)
+				score := math.Round(clamp(pBTTS*45.0+bttsRate*50.0+valueBonus, 0, 100)*10) / 10
+				if score >= 72.0 {
 					options = append(options, ExpressSelectionOption{
 						Match:      m,
 						MarketKey:  prediction.MarketKeyBTTS,
 						MarketName: "Обе забьют",
 						Selection:  "Да",
-						Odds:       fairOdds,
+						Odds:       m.OddsBTTSYes,
 						Reason:     fmt.Sprintf("%s забивает в %d/%d и пропускает в %d/%d · %s забивает в %d/%d и пропускает в %d/%d", hName, hScored, hAll.Matches, hConceded, hAll.Matches, aName, aScored, aAll.Matches, aConceded, aAll.Matches),
 						Score:      score,
 					})
@@ -606,6 +618,11 @@ SELECT pf.id AS fixture_id,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Home', '1') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_home_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Draw', 'X') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_draw_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Away', '2') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_away_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 2 AND (po.label = '1X' OR po.label LIKE '% or Draw') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_1x_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 2 AND (po.label = 'X2' OR po.label LIKE 'Draw or %') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_x2_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 80 AND po.label = 'Over' AND (po.total = '2.5' OR po.name = '2.5') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_over25_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 80 AND po.label = 'Under' AND (po.total = '2.5' OR po.name = '2.5') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_under25_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 14 AND po.label = 'Yes' ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_btts_yes_str,
        COALESCE(
            (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = th.id AND pss.season_id = pf.season_id),
            (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
@@ -635,6 +652,7 @@ ORDER BY pf.starting_at ASC`
 	for rows.Next() {
 		var m ExpressCandidateMatch
 		var oddsHStr, oddsDStr, oddsAStr string
+		var odds1XStr, oddsX2Str, oddsOver25Str, oddsUnder25Str, oddsBTTSYesStr string
 		if err := rows.Scan(
 			&m.FixtureID,
 			&m.LeagueID,
@@ -650,6 +668,11 @@ ORDER BY pf.starting_at ASC`
 			&oddsHStr,
 			&oddsDStr,
 			&oddsAStr,
+			&odds1XStr,
+			&oddsX2Str,
+			&oddsOver25Str,
+			&oddsUnder25Str,
+			&oddsBTTSYesStr,
 			&m.HomeFormRank,
 			&m.AwayFormRank,
 		); err != nil {
@@ -659,6 +682,11 @@ ORDER BY pf.starting_at ASC`
 		m.OddsHome, _ = strconv.ParseFloat(strings.TrimSpace(oddsHStr), 64)
 		m.OddsDraw, _ = strconv.ParseFloat(strings.TrimSpace(oddsDStr), 64)
 		m.OddsAway, _ = strconv.ParseFloat(strings.TrimSpace(oddsAStr), 64)
+		m.Odds1X, _ = strconv.ParseFloat(strings.TrimSpace(odds1XStr), 64)
+		m.OddsX2, _ = strconv.ParseFloat(strings.TrimSpace(oddsX2Str), 64)
+		m.OddsOver25, _ = strconv.ParseFloat(strings.TrimSpace(oddsOver25Str), 64)
+		m.OddsUnder25, _ = strconv.ParseFloat(strings.TrimSpace(oddsUnder25Str), 64)
+		m.OddsBTTSYes, _ = strconv.ParseFloat(strings.TrimSpace(oddsBTTSYesStr), 64)
 
 		// Дефолтные средние значения голов команд для расчета тоталов
 		m.HomeRecentGoals = 1.65
@@ -759,6 +787,11 @@ SELECT pf.id AS fixture_id,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Home', '1') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_home_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Draw', 'X') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_draw_str,
        COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Away', '2') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_away_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 2 AND (po.label = '1X' OR po.label LIKE '% or Draw') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_1x_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 2 AND (po.label = 'X2' OR po.label LIKE 'Draw or %') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_x2_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 80 AND po.label = 'Over' AND (po.total = '2.5' OR po.name = '2.5') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_over25_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 80 AND po.label = 'Under' AND (po.total = '2.5' OR po.name = '2.5') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_under25_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 14 AND po.label = 'Yes' ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_btts_yes_str,
        COALESCE(
            (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = th.id AND pss.season_id = pf.season_id),
            (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
@@ -790,6 +823,7 @@ ORDER BY pf.starting_at ASC`
 	for rows.Next() {
 		var m ExpressCandidateMatch
 		var oddsHStr, oddsDStr, oddsAStr string
+		var odds1XStr, oddsX2Str, oddsOver25Str, oddsUnder25Str, oddsBTTSYesStr string
 		if err := rows.Scan(
 			&m.FixtureID,
 			&m.LeagueID,
@@ -805,6 +839,11 @@ ORDER BY pf.starting_at ASC`
 			&oddsHStr,
 			&oddsDStr,
 			&oddsAStr,
+			&odds1XStr,
+			&oddsX2Str,
+			&oddsOver25Str,
+			&oddsUnder25Str,
+			&oddsBTTSYesStr,
 			&m.HomeFormRank,
 			&m.AwayFormRank,
 		); err != nil {
@@ -814,6 +853,11 @@ ORDER BY pf.starting_at ASC`
 		m.OddsHome, _ = strconv.ParseFloat(strings.TrimSpace(oddsHStr), 64)
 		m.OddsDraw, _ = strconv.ParseFloat(strings.TrimSpace(oddsDStr), 64)
 		m.OddsAway, _ = strconv.ParseFloat(strings.TrimSpace(oddsAStr), 64)
+		m.Odds1X, _ = strconv.ParseFloat(strings.TrimSpace(odds1XStr), 64)
+		m.OddsX2, _ = strconv.ParseFloat(strings.TrimSpace(oddsX2Str), 64)
+		m.OddsOver25, _ = strconv.ParseFloat(strings.TrimSpace(oddsOver25Str), 64)
+		m.OddsUnder25, _ = strconv.ParseFloat(strings.TrimSpace(oddsUnder25Str), 64)
+		m.OddsBTTSYes, _ = strconv.ParseFloat(strings.TrimSpace(oddsBTTSYesStr), 64)
 
 		if m.OddsHome > 1.0 && m.OddsAway > 1.0 {
 			m.LeagueName, m.CountryFlag = GetLeagueNameAndFlag(m.LeagueID)

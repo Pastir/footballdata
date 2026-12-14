@@ -32,15 +32,19 @@ type HistoricalMatchStat struct {
 	HasStats    bool
 }
 
-// Match1X2Context объединяет все 6 исторических срезов (дом/выезд/общие/H2H) для одного матча.
+// Match1X2Context объединяет все 6 исторических срезов (дом/выезд/общие/H2H) и кадровые потери для одного матча.
 type Match1X2Context struct {
-	Match         ExpressCandidateMatch
-	VenueH2H      []HistoricalMatchStat // До 5 последних очных на поле хозяев (за 5 сезонов)
-	AllH2H        []HistoricalMatchStat // До 5 последних очных на любом поле (за 5 сезонов)
-	HomeLast5Home []HistoricalMatchStat // Последние 5 домашних матчей хозяев
-	AwayLast5Away []HistoricalMatchStat // Последние 5 выездных матчей гостей
-	HomeLast5All  []HistoricalMatchStat // Последние 5 матчей хозяев всего
-	AwayLast5All  []HistoricalMatchStat // Последние 5 матчей гостей всего
+	Match              ExpressCandidateMatch
+	VenueH2H           []HistoricalMatchStat // До 5 последних очных на поле хозяев (за 5 сезонов)
+	AllH2H             []HistoricalMatchStat // До 5 последних очных на любом поле (за 5 сезонов)
+	HomeLast5Home      []HistoricalMatchStat // Последние 5 домашних матчей хозяев
+	AwayLast5Away      []HistoricalMatchStat // Последние 5 выездных матчей гостей
+	HomeLast5All       []HistoricalMatchStat // Последние 5 матчей хозяев всего
+	AwayLast5All       []HistoricalMatchStat // Последние 5 матчей гостей всего
+	HomeSidelinedTotal int                   // Всего отсутствующих игроков у хозяев (травмы/дисквалификации)
+	HomeKeySidelined   int                   // Вылетевших игроков основы у хозяев (>= 5 выходов в старте за 120 дней)
+	AwaySidelinedTotal int                   // Всего отсутствующих игроков у гостей
+	AwayKeySidelined   int                   // Вылетевших игроков основы у гостей
 }
 
 // Express1X2Config задаёт пороги и коридор коэффициентов для 8-факторной модели 1X2.
@@ -75,6 +79,7 @@ type FactorBreakdown struct {
 	UndOverallWeak float64 `json:"und_overall_weak"`
 	StatsDominance float64 `json:"stats_dominance"`
 	TableAndOdds   float64 `json:"table_and_odds"`
+	SidelinedAdj   float64 `json:"sidelined_adj"`
 }
 
 // Scored1X2Option — результат оценки одного исхода (П1 или П2) по 8-факторной модели.
@@ -396,6 +401,17 @@ func scoreSingle1X2Side(mc Match1X2Context, selection string, cfg Express1X2Conf
 		return out
 	}
 
+	// Кадровый стоп-фильтр (provider_fixtures_sidelined): если у фаворита вылетели >= 3 игроков основы
+	favKeyOut, undKeyOut := mc.HomeKeySidelined, mc.AwayKeySidelined
+	if !isHomeFav {
+		favKeyOut, undKeyOut = mc.AwayKeySidelined, mc.HomeKeySidelined
+	}
+	if favKeyOut >= 3 && favKeyOut > undKeyOut+1 {
+		out.Vetoed = true
+		out.VetoReason = fmt.Sprintf("кадровый кризис фаворита: вылетели %d игроков основы", favKeyOut)
+		return out
+	}
+
 	// --- Вариант А: перераспределение весов при малом количестве H2H (< 3) ---
 	wVenueH2H := 15.0
 	wFavVenue := 15.0
@@ -455,23 +471,33 @@ func scoreSingle1X2Side(mc Match1X2Context, selection string, cfg Express1X2Conf
 		TableAndOdds:   math.Round(f8TableOdds*wTableOdds*10) / 10,
 	}
 
-	totalScore := f1VenueH2H*wVenueH2H +
-		f2FavVenue*wFavVenue +
-		f3UndVenue*wUndVenue +
-		f4AllH2H*wAllH2H +
-		f5FavAll*wFavAll +
-		f6UndAll*wUndAll +
-		f7Stats*wStats +
-		f8TableOdds*wTableOdds
+	// Кадровая поправка по вылетевшим игрокам основы (provider_fixtures_sidelined)
+	sidelinedAdj := 0.0
+	if favKeyOut >= 2 && favKeyOut > undKeyOut {
+		sidelinedAdj = -math.Min(float64(favKeyOut-undKeyOut)*4.0, 10.0)
+	} else if undKeyOut >= 2 && undKeyOut-favKeyOut >= 2 {
+		sidelinedAdj = math.Min(float64(undKeyOut-favKeyOut-1)*3.0, 6.0)
+	}
+	bd.SidelinedAdj = sidelinedAdj
+
+	totalScore := clamp(f1VenueH2H*wVenueH2H+
+		f2FavVenue*wFavVenue+
+		f3UndVenue*wUndVenue+
+		f4AllH2H*wAllH2H+
+		f5FavAll*wFavAll+
+		f6UndAll*wUndAll+
+		f7Stats*wStats+
+		f8TableOdds*wTableOdds+
+		sidelinedAdj, 0, 100)
 
 	out.Breakdown = bd
 	out.Option.Score = math.Round(totalScore*10) / 10
-	out.Option.Reason = build1X2Reason(m, isHomeFav, favVenue, undVenue, venueH2H, allH2H)
+	out.Option.Reason = build1X2Reason(m, isHomeFav, favVenue, undVenue, venueH2H, allH2H, favKeyOut, undKeyOut)
 
 	return out
 }
 
-func build1X2Reason(m ExpressCandidateMatch, isHomeFav bool, favVenue, undVenue, venueH2H, allH2H teamSliceSummary) string {
+func build1X2Reason(m ExpressCandidateMatch, isHomeFav bool, favVenue, undVenue, venueH2H, allH2H teamSliceSummary, favKeyOut, undKeyOut int) string {
 	var parts []string
 
 	if isHomeFav {
@@ -490,6 +516,9 @@ func build1X2Reason(m ExpressCandidateMatch, isHomeFav bool, favVenue, undVenue,
 
 	if favVenue.StatsMatches > 0 && undVenue.StatsMatches > 0 {
 		parts = append(parts, fmt.Sprintf("В створ: %.1f vs %.1f", favVenue.AvgSOTFor, undVenue.AvgSOTFor))
+	}
+	if undKeyOut >= 2 {
+		parts = append(parts, fmt.Sprintf("Потери соперника: %d основы", undKeyOut))
 	}
 
 	return strings.Join(parts, " · ")
@@ -809,6 +838,59 @@ WHERE fixture_id = ANY($1)
 			applyStats(contexts[i].AwayLast5Away)
 			applyStats(contexts[i].HomeLast5All)
 			applyStats(contexts[i].AwayLast5All)
+		}
+	}
+
+	// Батч-загрузка травм и дисквалификаций (provider_fixtures_sidelined) + определение игроков основы (>=5 стартов за 120 дней)
+	candFixtureIDs := make([]int, 0, len(matches))
+	for _, m := range matches {
+		if m.FixtureID > 0 {
+			candFixtureIDs = append(candFixtureIDs, m.FixtureID)
+		}
+	}
+	if len(candFixtureIDs) > 0 {
+		type sideKey struct{ fixtureID, teamID int }
+		type sideCounts struct{ total, key int }
+		sideMap := make(map[sideKey]sideCounts)
+
+		sideQuery := `
+WITH recent_starts AS (
+    SELECT plu.player_id, plu.team_id, COUNT(DISTINCT plu.fixture_id) AS starts_cnt
+    FROM provider_lineups plu
+    JOIN provider_fixtures pf ON pf.id = plu.fixture_id
+    WHERE plu.team_id = ANY($2)
+      AND plu.type_id = 11
+      AND pf.starting_at >= $3
+      AND pf.starting_at < $4
+    GROUP BY plu.player_id, plu.team_id
+)
+SELECT pfs.fixture_id,
+       pfs.participant_id,
+       COUNT(DISTINCT pfs.player_id) AS total_out,
+       COUNT(DISTINCT CASE WHEN COALESCE(rs.starts_cnt, 0) >= 5 THEN pfs.player_id END) AS key_out
+FROM provider_fixtures_sidelined pfs
+LEFT JOIN recent_starts rs ON rs.player_id = pfs.player_id AND rs.team_id = pfs.participant_id
+WHERE pfs.fixture_id = ANY($1)
+GROUP BY pfs.fixture_id, pfs.participant_id`
+
+		startsSince := referenceTime.AddDate(0, 0, -120)
+		if sdRows, sdErr := pool.Query(ctx, sideQuery, candFixtureIDs, teamIDs, startsSince, referenceTime); sdErr == nil {
+			defer sdRows.Close()
+			for sdRows.Next() {
+				var fid, tid, tot, key int
+				if err := sdRows.Scan(&fid, &tid, &tot, &key); err == nil {
+					sideMap[sideKey{fid, tid}] = sideCounts{total: tot, key: key}
+				}
+			}
+		}
+
+		for i := range contexts {
+			hc := sideMap[sideKey{contexts[i].Match.FixtureID, contexts[i].Match.HomeTeamID}]
+			ac := sideMap[sideKey{contexts[i].Match.FixtureID, contexts[i].Match.AwayTeamID}]
+			contexts[i].HomeSidelinedTotal = hc.total
+			contexts[i].HomeKeySidelined = hc.key
+			contexts[i].AwaySidelinedTotal = ac.total
+			contexts[i].AwayKeySidelined = ac.key
 		}
 	}
 

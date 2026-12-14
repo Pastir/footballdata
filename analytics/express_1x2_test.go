@@ -239,6 +239,7 @@ func TestBuildSmartExpressFromContexts_RealStatsAndMarketDiversity(t *testing.T)
 			FixtureID: 202, LeagueID: 82, HomeTeamID: 3, AwayTeamID: 4,
 			HomeTeamRu: "Айнтрахт", AwayTeamRu: "Штутгарт",
 			OddsHome: 2.30, OddsDraw: 3.60, OddsAway: 2.80,
+			OddsOver25: 1.62, OddsBTTSYes: 1.66,
 			HomeFormRank: 5, AwayFormRank: 6,
 			StartingAt: time.Now().Add(12 * time.Hour),
 		},
@@ -278,6 +279,7 @@ func TestBuildSmartExpressFromContexts_RealStatsAndMarketDiversity(t *testing.T)
 			FixtureID: 203, LeagueID: 8, HomeTeamID: 5, AwayTeamID: 6,
 			HomeTeamRu: "Астон Вилла", AwayTeamRu: "Фулхэм",
 			OddsHome: 2.15, OddsDraw: 3.40, OddsAway: 3.40,
+			Odds1X: 1.32,
 			HomeFormRank: 6, AwayFormRank: 12,
 			StartingAt: time.Now().Add(14 * time.Hour),
 		},
@@ -325,5 +327,71 @@ func TestBuildSmartExpressFromContexts_RealStatsAndMarketDiversity(t *testing.T)
 	}
 	if len(markets) < 2 {
 		t.Fatalf("expected mixed markets in Smart Express, got only %v", markets)
+	}
+}
+
+func TestEvaluate1X2Candidates_SidelinedKeyPlayersVetoAndBoost(t *testing.T) {
+	cfg := DefaultExpress1X2Config()
+	base := Match1X2Context{
+		Match: ExpressCandidateMatch{
+			FixtureID: 301, LeagueID: 8, HomeTeamID: 1, AwayTeamID: 2,
+			HomeTeamRu: "Арсенал", AwayTeamRu: "Бёрнли",
+			OddsHome: 1.35, OddsDraw: 5.00, OddsAway: 8.50,
+			HomeFormRank: 2, AwayFormRank: 18,
+			StartingAt: time.Now().Add(20 * time.Hour),
+		},
+		HomeLast5Home: []HistoricalMatchStat{
+			makeHist(1, 1, 90, 2, 0, 17, 6, 7, 2, 7, 2, 61, 39),
+			makeHist(2, 1, 91, 3, 0, 19, 5, 8, 1, 8, 2, 63, 37),
+			makeHist(3, 1, 92, 2, 0, 16, 7, 6, 2, 6, 3, 60, 40),
+			makeHist(4, 1, 93, 2, 1, 15, 7, 6, 2, 7, 3, 59, 41),
+			makeHist(5, 1, 94, 1, 0, 14, 6, 5, 2, 6, 2, 58, 42),
+		},
+		AwayLast5Away: []HistoricalMatchStat{
+			makeHist(6, 80, 2, 2, 0, 16, 6, 6, 2, 7, 2, 60, 40),
+			makeHist(7, 81, 2, 3, 0, 18, 5, 7, 1, 8, 2, 62, 38),
+			makeHist(8, 82, 2, 2, 1, 15, 7, 6, 2, 6, 3, 58, 42),
+			makeHist(9, 83, 2, 1, 0, 14, 6, 5, 2, 6, 2, 57, 43),
+			makeHist(10, 84, 2, 2, 0, 16, 5, 6, 1, 7, 2, 59, 41),
+		},
+		HomeLast5All: []HistoricalMatchStat{
+			makeHist(1, 1, 90, 2, 0, 17, 6, 7, 2, 7, 2, 61, 39),
+			makeHist(2, 1, 91, 3, 0, 19, 5, 8, 1, 8, 2, 63, 37),
+			makeHist(3, 1, 92, 2, 0, 16, 7, 6, 2, 6, 3, 60, 40),
+			makeHist(4, 1, 93, 2, 1, 15, 7, 6, 2, 7, 3, 59, 41),
+			makeHist(5, 1, 94, 1, 0, 14, 6, 5, 2, 6, 2, 58, 42),
+		},
+		AwayLast5All: []HistoricalMatchStat{
+			makeHist(6, 80, 2, 2, 0, 16, 6, 6, 2, 7, 2, 60, 40),
+			makeHist(7, 81, 2, 3, 0, 18, 5, 7, 1, 8, 2, 62, 38),
+			makeHist(8, 82, 2, 2, 1, 15, 7, 6, 2, 6, 3, 58, 42),
+			makeHist(9, 83, 2, 1, 0, 14, 6, 5, 2, 6, 2, 57, 43),
+			makeHist(10, 84, 2, 2, 0, 16, 5, 6, 1, 7, 2, 59, 41),
+		},
+	}
+
+	// Сценарий А: у фаворита вылетели 3 игрока основы -> обязан получить Veto
+	favCrisis := base
+	favCrisis.Match.FixtureID = 302
+	favCrisis.HomeKeySidelined = 3
+	favCrisis.AwayKeySidelined = 0
+
+	// Сценарий Б: у аутсайдера вылетели 3 игрока основы -> бонус к Score
+	undCrisis := base
+	undCrisis.Match.FixtureID = 303
+	undCrisis.HomeKeySidelined = 0
+	undCrisis.AwayKeySidelined = 3
+
+	res := Evaluate1X2Candidates([]Match1X2Context{base, favCrisis, undCrisis}, cfg)
+	var byID = map[int]Scored1X2Option{}
+	for _, r := range res {
+		byID[r.Option.Match.FixtureID] = r
+	}
+
+	if !byID[302].Vetoed {
+		t.Fatalf("expected favorite with 3 key sidelined players to be vetoed")
+	}
+	if byID[303].Breakdown.SidelinedAdj <= 0 {
+		t.Fatalf("expected positive SidelinedAdj when underdog misses 3 key starters, got %.1f", byID[303].Breakdown.SidelinedAdj)
 	}
 }
