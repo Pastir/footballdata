@@ -85,7 +85,11 @@ func Dispatch(ctx context.Context, taskData config.TaskData) error {
 	case "syncAll", "syncData", "generateAll":
 		return dispatchSyncAll(ctx, taskData, log)
 	case "express", "accumulator", "smartBet", "smartExpress", "expressBet":
-		return dispatchExpress(ctx, taskData, log)
+		return dispatchExpressWithMode(ctx, taskData, log, "smart")
+	case "express1x2", "1x2", "1x2Express":
+		return dispatchExpressWithMode(ctx, taskData, log, "express1x2")
+	case "double1x2", "dailyDouble", "double":
+		return dispatchExpressWithMode(ctx, taskData, log, "double1x2")
 	case "banter", "anomaly", "anomalyCard", "banterCard":
 		return dispatchBanter(ctx, taskData, log)
 	case "refreshBanter", "repairBanter", "updateBanterCaptions":

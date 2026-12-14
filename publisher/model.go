@@ -17,6 +17,8 @@ const (
 	PubTypeFacts         PublicationType = "facts"
 	PubTypePrediction    PublicationType = "prediction"
 	PubTypeExpress       PublicationType = "express"
+	PubTypeExpress1X2    PublicationType = "express_1x2"
+	PubTypeDouble1X2     PublicationType = "double_1x2"
 	PubTypeInsight             PublicationType = "insight"
 	PubTypeBanter              PublicationType = "banter"
 	PubTypeRescheduledFixtures PublicationType = "rescheduled_fixtures"

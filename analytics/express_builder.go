@@ -119,7 +119,276 @@ type SmartExpressPlan struct {
 	AnalysisText     string                   `json:"analysis_text"`
 }
 
-// BuildSmartExpress отбирает 3 наиболее надежных и математически обоснованных события с итоговым коэффициентом 3.50–5.00.
+// BuildSmartExpressFromContexts формирует обновлённый Смарт-Экспресс (микс рынков: 1X2, 1X/X2, ТБ 2.5, ОЗ)
+// строго на основе реальной статистики, реальных котировок 1X2 и сортировки по максимальному Score (без подгона под 4.20).
+func BuildSmartExpressFromContexts(contexts []Match1X2Context) (*SmartExpressPlan, error) {
+	if len(contexts) < 3 {
+		return nil, fmt.Errorf("insufficient matches for smart express: got %d, required at least 3", len(contexts))
+	}
+
+	var options []ExpressSelectionOption
+
+	// 1. Добавляем проверенные 1X2 исходы из 8-факторной модели
+	cfg1x2 := DefaultExpress1X2Config()
+	scored1x2 := Evaluate1X2Candidates(contexts, cfg1x2)
+	for _, sc := range scored1x2 {
+		if !sc.Vetoed && sc.Option.Score >= 70.0 {
+			options = append(options, sc.Option)
+		}
+	}
+
+	for _, mc := range contexts {
+		m := mc.Match
+		hName := m.HomeDisplayName()
+		aName := m.AwayDisplayName()
+
+		hHome := summarizeForTeam(mc.HomeLast5Home, m.HomeTeamID)
+		aAway := summarizeForTeam(mc.AwayLast5Away, m.AwayTeamID)
+		hAll := summarizeForTeam(mc.HomeLast5All, m.HomeTeamID)
+		aAll := summarizeForTeam(mc.AwayLast5All, m.AwayTeamID)
+
+		if hAll.Matches < 3 || aAll.Matches < 3 {
+			continue
+		}
+
+		// 2. Двойной шанс 1X (реальный расчёт из 1X2 + проверка непобедимости дома)
+		if m.OddsHome >= 1.75 && m.OddsHome <= 2.60 && m.OddsDraw > 1.0 && hHome.Matches >= 3 && aAway.Matches >= 3 {
+			odds1X := math.Round((1.0/(1.0/m.OddsHome+1.0/m.OddsDraw))*0.96*100) / 100
+			homeUnbeatRate := float64(hHome.Wins+hHome.Draws) / float64(hHome.Matches)
+			awayNoWinRate := float64(aAway.Draws+aAway.Losses) / float64(aAway.Matches)
+			if odds1X >= 1.22 && odds1X <= 1.58 && homeUnbeatRate >= 0.80 && awayNoWinRate >= 0.60 && hAll.ConsecLosses < 2 {
+				score := math.Round((homeUnbeatRate*45.0+awayNoWinRate*35.0+strengthNorm(hAll)*20.0)*10) / 10
+				if score >= 72.0 {
+					options = append(options, ExpressSelectionOption{
+						Match:      m,
+						MarketKey:  prediction.MarketKeyDoubleChance,
+						MarketName: "Двойной шанс",
+						Selection:  "1X",
+						Odds:       odds1X,
+						Reason:     fmt.Sprintf("%s дома: %dВ-%dН-%dП · %s в гостях: %dВ-%dН-%dП", hName, hHome.Wins, hHome.Draws, hHome.Losses, aName, aAway.Wins, aAway.Draws, aAway.Losses),
+						Score:      score,
+					})
+				}
+			}
+		}
+
+		// 3. Двойной шанс X2 (реальный расчёт из 1X2 + проверка стабильности на выезде)
+		if m.OddsAway >= 1.75 && m.OddsAway <= 2.55 && m.OddsDraw > 1.0 && aAway.Matches >= 3 && hHome.Matches >= 3 {
+			oddsX2 := math.Round((1.0/(1.0/m.OddsAway+1.0/m.OddsDraw))*0.96*100) / 100
+			awayUnbeatRate := float64(aAway.Wins+aAway.Draws) / float64(aAway.Matches)
+			homeNoWinRate := float64(hHome.Draws+hHome.Losses) / float64(hHome.Matches)
+			if oddsX2 >= 1.22 && oddsX2 <= 1.58 && awayUnbeatRate >= 0.80 && homeNoWinRate >= 0.60 && aAll.ConsecLosses < 2 {
+				score := math.Round((awayUnbeatRate*45.0+homeNoWinRate*35.0+strengthNorm(aAll)*20.0)*10) / 10
+				if score >= 72.0 {
+					options = append(options, ExpressSelectionOption{
+						Match:      m,
+						MarketKey:  prediction.MarketKeyDoubleChance,
+						MarketName: "Двойной шанс",
+						Selection:  "X2",
+						Odds:       oddsX2,
+						Reason:     fmt.Sprintf("%s на выезде: %dВ-%dН-%dП · %s дома: %dВ-%dН-%dП", aName, aAway.Wins, aAway.Draws, aAway.Losses, hName, hHome.Wins, hHome.Draws, hHome.Losses),
+						Score:      score,
+					})
+				}
+			}
+		}
+
+		// Считаем реальные ожидаемые голы λ из последних 5 матчей (дом/выезд + общие)
+		hSlice := hHome
+		if hSlice.Matches < 3 {
+			hSlice = hAll
+		}
+		aSlice := aAway
+		if aSlice.Matches < 3 {
+			aSlice = aAll
+		}
+		lambdaHome := (float64(hSlice.GoalsFor)/float64(hSlice.Matches) + float64(aSlice.GoalsAgainst)/float64(aSlice.Matches)) / 2.0
+		lambdaAway := (float64(aSlice.GoalsFor)/float64(aSlice.Matches) + float64(hSlice.GoalsAgainst)/float64(hSlice.Matches)) / 2.0
+		lambdaTotal := lambdaHome + lambdaAway
+
+		// 4. Тотал больше 2.5 — строго по реальным голам и частоте ТБ 2.5 в последних 10 матчах команд
+		over25Hits, totalChecked := countOver25(mc.HomeLast5All, mc.AwayLast5All)
+		over25Rate := 0.0
+		if totalChecked > 0 {
+			over25Rate = float64(over25Hits) / float64(totalChecked)
+		}
+		if lambdaTotal >= 3.10 && over25Rate >= 0.65 && totalChecked >= 8 {
+			pOver25 := poissonOver25(lambdaTotal)
+			if pOver25 >= 0.52 {
+				fairOdds := clamp(math.Round((0.94/pOver25)*100)/100, 1.45, 1.95)
+				score := math.Round((clamp((lambdaTotal-2.5)/1.5, 0, 1)*45.0+over25Rate*55.0)*10) / 10
+				if score >= 74.0 {
+					options = append(options, ExpressSelectionOption{
+						Match:      m,
+						MarketKey:  prediction.MarketKeyOverUnder,
+						MarketName: "Тотал голов",
+						Selection:  "Over 2.5",
+						Odds:       fairOdds,
+						Reason:     fmt.Sprintf("Ожидаемые голы %.2f · ТБ 2.5 прошёл в %d из %d последних матчей команд", lambdaTotal, over25Hits, totalChecked),
+						Score:      score,
+					})
+				}
+			}
+		}
+
+		// 5. Обе забьют — Да (BTTS Yes) — строго если обе команды регулярно забивают И пропускают
+		hScored, hConceded := countScoredConceded(mc.HomeLast5All, m.HomeTeamID)
+		aScored, aConceded := countScoredConceded(mc.AwayLast5All, m.AwayTeamID)
+		if hAll.Matches >= 4 && aAll.Matches >= 4 &&
+			hScored >= hAll.Matches-1 && aScored >= aAll.Matches-1 &&
+			hConceded >= 3 && aConceded >= 3 &&
+			lambdaHome >= 1.20 && lambdaAway >= 1.15 {
+			pBTTS := (1.0 - math.Exp(-lambdaHome)) * (1.0 - math.Exp(-lambdaAway))
+			if pBTTS >= 0.50 {
+				fairOdds := clamp(math.Round((0.94/pBTTS)*100)/100, 1.50, 1.95)
+				bttsRate := float64(hScored+aScored+hConceded+aConceded) / float64(2*(hAll.Matches+aAll.Matches))
+				score := math.Round((pBTTS*45.0+bttsRate*55.0)*10) / 10
+				if score >= 74.0 {
+					options = append(options, ExpressSelectionOption{
+						Match:      m,
+						MarketKey:  prediction.MarketKeyBTTS,
+						MarketName: "Обе забьют",
+						Selection:  "Да",
+						Odds:       fairOdds,
+						Reason:     fmt.Sprintf("%s забивает в %d/%d и пропускает в %d/%d · %s забивает в %d/%d и пропускает в %d/%d", hName, hScored, hAll.Matches, hConceded, hAll.Matches, aName, aScored, aAll.Matches, aConceded, aAll.Matches),
+						Score:      score,
+					})
+				}
+			}
+		}
+	}
+
+	if len(options) < 3 {
+		return nil, fmt.Errorf("could not generate sufficient high-confidence smart express options: got %d, required >= 3", len(options))
+	}
+
+	// Сортируем строго по убыванию Score (надёжность прежде всего, никакой подгонки под 4.20!)
+	sort.SliceStable(options, func(i, j int) bool {
+		if options[i].Score != options[j].Score {
+			return options[i].Score > options[j].Score
+		}
+		return options[i].Odds < options[j].Odds
+	})
+
+	// Берём лучший вариант на каждый уникальный матч
+	var uniqueBest []ExpressSelectionOption
+	seenFixtures := make(map[int]bool)
+	for _, opt := range options {
+		if seenFixtures[opt.Match.FixtureID] {
+			continue
+		}
+		seenFixtures[opt.Match.FixtureID] = true
+		uniqueBest = append(uniqueBest, opt)
+	}
+
+	if len(uniqueBest) < 3 {
+		return nil, fmt.Errorf("failed to select 3 distinct matches for smart express: got %d", len(uniqueBest))
+	}
+
+	// Выбираем топ-3 с мягким приоритетом разнообразия рынков среди топ-6 надёжных вариантов
+	selected := make([]ExpressSelectionOption, 0, 3)
+	usedIdx := make(map[int]bool)
+	usedMarkets := make(map[prediction.MarketKey]int)
+
+	// Сначала берём абсолютного лидера #1
+	selected = append(selected, uniqueBest[0])
+	usedIdx[0] = true
+	usedMarkets[uniqueBest[0].MarketKey]++
+
+	// Для 2-го и 3-го слота среди топ-6 с Score >= 74 предпочитаем не повторять один и тот же рынок 3 раза подряд
+	limitPool := len(uniqueBest)
+	if limitPool > 6 {
+		limitPool = 6
+	}
+	for len(selected) < 3 {
+		bestIdx := -1
+		bestEffScore := -1.0
+		for i := 0; i < limitPool; i++ {
+			if usedIdx[i] {
+				continue
+			}
+			eff := uniqueBest[i].Score
+			if usedMarkets[uniqueBest[i].MarketKey] >= 2 {
+				eff -= 4.0 // Лёгкий штраф за 3-й одинаковый рынок, чтобы Смарт-Экспресс оставался миксом
+			}
+			if eff > bestEffScore {
+				bestEffScore = eff
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		usedIdx[bestIdx] = true
+		usedMarkets[uniqueBest[bestIdx].MarketKey]++
+		selected = append(selected, uniqueBest[bestIdx])
+	}
+
+	sort.Slice(selected, func(i, j int) bool {
+		return selected[i].Match.StartingAt.Before(selected[j].Match.StartingAt)
+	})
+
+	finalOdds := 1.0
+	sumScore := 0.0
+	for _, s := range selected {
+		finalOdds *= s.Odds
+		sumScore += s.Score
+	}
+	finalOdds = math.Round(finalOdds*100) / 100
+	avgScore := sumScore / float64(len(selected))
+
+	return &SmartExpressPlan{
+		Title:            "🧠 СМАРТ-ЭКСПРЕСС • МИКС РЫНКОВ (DATA-DRIVEN)",
+		TotalOdds:        finalOdds,
+		Confidence:       math.Round((avgScore/10.0)*10) / 10,
+		ValueEdge:        math.Round((avgScore-65.0)*0.35*10) / 10,
+		RecommendedStake: 1.0,
+		Selections:       selected,
+	}, nil
+}
+
+func poissonOver25(lambda float64) float64 {
+	if lambda <= 0 {
+		return 0
+	}
+	e := math.Exp(-lambda)
+	pUnder := e * (1.0 + lambda + (lambda*lambda)/2.0)
+	return clamp(1.0-pUnder, 0, 1)
+}
+
+func countOver25(a, b []HistoricalMatchStat) (hits int, total int) {
+	for _, m := range a {
+		total++
+		if m.HomeGoals+m.AwayGoals >= 3 {
+			hits++
+		}
+	}
+	for _, m := range b {
+		total++
+		if m.HomeGoals+m.AwayGoals >= 3 {
+			hits++
+		}
+	}
+	return hits, total
+}
+
+func countScoredConceded(matches []HistoricalMatchStat, teamID int) (scored int, conceded int) {
+	for _, m := range matches {
+		gf, ga := m.HomeGoals, m.AwayGoals
+		if m.AwayTeamID == teamID {
+			gf, ga = m.AwayGoals, m.HomeGoals
+		}
+		if gf > 0 {
+			scored++
+		}
+		if ga > 0 {
+			conceded++
+		}
+	}
+	return scored, conceded
+}
+
+// BuildSmartExpress отбирает 3 наиболее надежных и математически обоснованных события (legacy fallback без исторического контекста).
 func BuildSmartExpress(matches []ExpressCandidateMatch) (*SmartExpressPlan, error) {
 	if len(matches) < 3 {
 		return nil, fmt.Errorf("insufficient matches for express: got %d, required at least 3", len(matches))
@@ -334,9 +603,9 @@ SELECT pf.id AS fixture_id,
        COALESCE(ta.locale->'ru'->>'short', ta.locale->'ru'->>'long', ta.name) AS away_name_ru,
        COALESCE(ta.image_path, '') AS away_logo,
        pf.starting_at,
-       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Home' LIMIT 1), '') AS odds_home_str,
-       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Draw' LIMIT 1), '') AS odds_draw_str,
-       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label = 'Away' LIMIT 1), '') AS odds_away_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Home', '1') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_home_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Draw', 'X') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_draw_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Away', '2') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_away_str,
        COALESCE(
            (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = th.id AND pss.season_id = pf.season_id),
            (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
@@ -453,6 +722,106 @@ func FetchAllLeaguesCandidateMatches(ctx context.Context, pool *pgxpool.Pool) ([
 	}
 
 	return allMatches, nil
+}
+
+// FetchUpcomingWindowCandidateMatches загружает все предстоящие матчи с котировками 1X2 в заданном временном окне [from, to]
+// по всем переданным лигам (или всем активным лигам, если leagues пуст). Не привязан к дням недели или номерам туров!
+func FetchUpcomingWindowCandidateMatches(ctx context.Context, pool *pgxpool.Pool, leagues []int, from, to time.Time) ([]ExpressCandidateMatch, error) {
+	if pool == nil {
+		return nil, fmt.Errorf("pool is nil")
+	}
+
+	if len(leagues) == 0 {
+		catalog, err := GetActiveLeagues(ctx, pool)
+		if err != nil {
+			return nil, fmt.Errorf("GetActiveLeagues: %w", err)
+		}
+		for _, l := range catalog.Leagues {
+			leagues = append(leagues, l.LeagueID)
+		}
+	}
+	if len(leagues) == 0 {
+		return nil, nil
+	}
+
+	query := `
+SELECT pf.id AS fixture_id,
+       pf.league_id,
+       th.id AS home_id,
+       th.name AS home_name,
+       COALESCE(th.locale->'ru'->>'short', th.locale->'ru'->>'long', th.name) AS home_name_ru,
+       COALESCE(th.image_path, '') AS home_logo,
+       ta.id AS away_id,
+       ta.name AS away_name,
+       COALESCE(ta.locale->'ru'->>'short', ta.locale->'ru'->>'long', ta.name) AS away_name_ru,
+       COALESCE(ta.image_path, '') AS away_logo,
+       pf.starting_at,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Home', '1') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_home_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Draw', 'X') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_draw_str,
+       COALESCE((SELECT po.value FROM provider_odds po WHERE po.fixture_id = pf.id AND po.market_id = 1 AND po.label IN ('Away', '2') ORDER BY (po.bookmaker_id = 2) DESC, po.bookmaker_id ASC LIMIT 1), '') AS odds_away_str,
+       COALESCE(
+           (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = th.id AND pss.season_id = pf.season_id),
+           (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = th.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
+           10
+       ) AS home_rank,
+       COALESCE(
+           (SELECT pss.position FROM provider_season_standings pss WHERE pss.participant_id = ta.id AND pss.season_id = pf.season_id),
+           (SELECT ps.position FROM provider_standings ps WHERE ps.participant_id = ta.id AND ps.season_id = pf.season_id ORDER BY ps.id DESC LIMIT 1),
+           10
+       ) AS away_rank
+FROM provider_fixtures pf
+JOIN provider_fixtures_participants fh ON fh.fixture_id = pf.id AND fh.location = 'home'
+JOIN provider_teams th ON th.id = fh.participant_id
+JOIN provider_fixtures_participants fa ON fa.fixture_id = pf.id AND fa.location = 'away'
+JOIN provider_teams ta ON ta.id = fa.participant_id
+WHERE pf.league_id = ANY($1)
+  AND pf.starting_at >= $2
+  AND pf.starting_at <= $3
+  AND pf.state_id IN (1, 2, 3, 4)
+ORDER BY pf.starting_at ASC`
+
+	rows, err := pool.Query(ctx, query, leagues, from, to)
+	if err != nil {
+		return nil, fmt.Errorf("query upcoming window candidate matches: %w", err)
+	}
+	defer rows.Close()
+
+	var matches []ExpressCandidateMatch
+	for rows.Next() {
+		var m ExpressCandidateMatch
+		var oddsHStr, oddsDStr, oddsAStr string
+		if err := rows.Scan(
+			&m.FixtureID,
+			&m.LeagueID,
+			&m.HomeTeamID,
+			&m.HomeTeamName,
+			&m.HomeTeamRu,
+			&m.HomeTeamLogo,
+			&m.AwayTeamID,
+			&m.AwayTeamName,
+			&m.AwayTeamRu,
+			&m.AwayTeamLogo,
+			&m.StartingAt,
+			&oddsHStr,
+			&oddsDStr,
+			&oddsAStr,
+			&m.HomeFormRank,
+			&m.AwayFormRank,
+		); err != nil {
+			return nil, fmt.Errorf("scan upcoming window match: %w", err)
+		}
+
+		m.OddsHome, _ = strconv.ParseFloat(strings.TrimSpace(oddsHStr), 64)
+		m.OddsDraw, _ = strconv.ParseFloat(strings.TrimSpace(oddsDStr), 64)
+		m.OddsAway, _ = strconv.ParseFloat(strings.TrimSpace(oddsAStr), 64)
+
+		if m.OddsHome > 1.0 && m.OddsAway > 1.0 {
+			m.LeagueName, m.CountryFlag = GetLeagueNameAndFlag(m.LeagueID)
+			matches = append(matches, m)
+		}
+	}
+
+	return matches, nil
 }
 
 // GetUpcomingRound возвращает ID и название ближайшего предстоящего тура текущего сезона на основе get_neighbor_rounds.

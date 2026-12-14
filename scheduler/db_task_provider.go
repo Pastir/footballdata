@@ -285,6 +285,117 @@ func (p *DBTaskProvider) GetDueTasks(ctx context.Context, now time.Time) ([]Publ
 				}
 			}
 		}
+
+		// 4. Календарный автопилот купонов (без привязки к дням недели — работает на выходных, мидвиках, праздниках и еврокубках)
+		// 4.1 Кластерные купоны: Экспресс 1X2 (3–5 матчей) и Смарт-Экспресс (микс рынков),
+		// когда в ближайшие 72ч запланировано >= 8 матчей с котировками и до первого матча осталось <= 24ч.
+		clusterMatches, cErr := analytics.FetchUpcomingWindowCandidateMatches(ctx, p.pool, p.leagues, nowUTC.Add(30*time.Minute), nowUTC.Add(72*time.Hour))
+		if cErr == nil && len(clusterMatches) >= 8 {
+			timeToFirst := clusterMatches[0].StartingAt.Sub(nowUTC)
+			if timeToFirst <= 24*time.Hour && timeToFirst >= 30*time.Minute {
+				year, week := nowUTC.ISOWeek()
+				slot := 2
+				if nowUTC.Weekday() >= time.Monday && nowUTC.Weekday() <= time.Thursday {
+					slot = 1
+				}
+				clusterKey := year*1000 + week*10 + slot
+
+				// 4.1.a Экспресс 1X2 (3–5 матчей, 8-факторная модель)
+				already1X2 := false
+				if p.storage != nil {
+					already1X2, _ = p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeExpress1X2, 0, clusterKey)
+				}
+				if !already1X2 {
+					tasks = append(tasks, PublicationTask{
+						ChannelID:       p.channelID,
+						BotToken:        p.botToken,
+						PublicationType: publisher.PubTypeExpress1X2,
+						LeagueID:        0,
+						RoundID:         clusterKey,
+						Title:           fmt.Sprintf("Экспресс 1X2 (кластер %d, %d матчей)", clusterKey, len(clusterMatches)),
+						ExecuteFunc: func(execCtx context.Context) error {
+							var td config.TaskData
+							td.Init()
+							td.Args = config.LineArgs{
+								TaskName: "PublishToTelegram",
+								Type:     "express1x2",
+								RoundId:  clusterKey,
+								Publish:  true,
+							}
+							return publisher.Dispatch(execCtx, td)
+						},
+					})
+				}
+
+				// 4.1.b Смарт-Экспресс (микс рынков на реальной статистике)
+				alreadySmart := false
+				if p.storage != nil {
+					alreadySmart, _ = p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeExpress, 0, clusterKey)
+				}
+				if !alreadySmart {
+					tasks = append(tasks, PublicationTask{
+						ChannelID:       p.channelID,
+						BotToken:        p.botToken,
+						PublicationType: publisher.PubTypeExpress,
+						LeagueID:        0,
+						RoundID:         clusterKey,
+						Title:           fmt.Sprintf("Смарт-Экспресс (кластер %d, %d матчей)", clusterKey, len(clusterMatches)),
+						ExecuteFunc: func(execCtx context.Context) error {
+							var td config.TaskData
+							td.Init()
+							td.Args = config.LineArgs{
+								TaskName: "PublishToTelegram",
+								Type:     "express",
+								RoundId:  clusterKey,
+								Publish:  true,
+							}
+							return publisher.Dispatch(execCtx, td)
+						},
+					})
+				}
+			}
+		}
+
+		// 4.2 Двойник дня 1X2 (2 самых надёжных матча) — в ЛЮБОЙ игровой день, когда на сегодня >= 4 матчей с кэфами
+		if nowUTC.Hour() >= 10 {
+			todayMatches, tErr := analytics.FetchUpcomingWindowCandidateMatches(ctx, p.pool, p.leagues, nowUTC.Add(30*time.Minute), nowUTC.Add(18*time.Hour))
+			if tErr == nil && len(todayMatches) >= 4 {
+				dateKey := 0
+				_, _ = fmt.Sscanf(nowUTC.Format("20060102"), "%d", &dateKey)
+				alreadyDouble := false
+				if p.storage != nil && dateKey > 0 {
+					alreadyDouble, _ = p.storage.IsAlreadyPublished(ctx, p.channelID, publisher.PubTypeDouble1X2, 0, dateKey)
+				}
+				if !alreadyDouble && dateKey > 0 {
+					// Проверяем заранее, набираются ли 2 кандидата выше порога (чтобы не ставить заведомо пустую задачу)
+					if contexts, eErr := analytics.EnrichCandidatesWith1X2Context(ctx, p.pool, todayMatches, nowUTC); eErr == nil {
+						cfg1x2 := analytics.DefaultExpress1X2Config()
+						scored := analytics.Evaluate1X2Candidates(contexts, cfg1x2)
+						if _, bErr := analytics.BuildDailyDouble1X2(scored, cfg1x2, nil); bErr == nil {
+							tasks = append(tasks, PublicationTask{
+								ChannelID:       p.channelID,
+								BotToken:        p.botToken,
+								PublicationType: publisher.PubTypeDouble1X2,
+								LeagueID:        0,
+								RoundID:         dateKey,
+								Title:           fmt.Sprintf("Двойник дня 1X2 (%s, %d матчей в линии)", nowUTC.Format("02.01"), len(todayMatches)),
+								ExecuteFunc: func(execCtx context.Context) error {
+									var td config.TaskData
+									td.Init()
+									td.Args = config.LineArgs{
+										TaskName: "PublishToTelegram",
+										Type:     "double1x2",
+										RoundId:  dateKey,
+										Publish:  true,
+									}
+									return publisher.Dispatch(execCtx, td)
+								},
+							})
+						}
+					}
+				}
+			}
+		}
 	}
 
 	return tasks, nil

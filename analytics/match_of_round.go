@@ -116,7 +116,60 @@ const (
 	// 30.0 означает, что Importance может добавить максимум
 	// 30 баллов к BaseScore.
 	maxImportanceBonus = 30.0
+
+	// marqueeMatchBonus — бонус за вывеску «Битва грандов», когда встречаются два
+	// исторических топ-клуба (например, Манчестер Сити — Челси, Эль Класико, Дерби Италии).
+	// Умеренный размер (+12) не позволяет провальному матчу #14 vs #15 обойти битву за титул #1 vs #2,
+	// но защищает вывеску топ-клубов от проигрыша матчу с сенсационным новичком (Ливерпуль — Лидс).
+	marqueeMatchBonus = 12.0
 )
+
+// marqueeClubIDs — канонические Sportmonks ID исторических грандов Топ-5 лиг.
+var marqueeClubIDs = map[int64]bool{
+	// Premier League (Big 6)
+	19: true, // Arsenal
+	18: true, // Chelsea
+	8:  true, // Liverpool
+	9:  true, // Manchester City
+	14: true, // Manchester United
+	6:  true, // Tottenham Hotspur
+
+	// La Liga
+	3468:  true, // Real Madrid
+	83:    true, // FC Barcelona
+	7980:  true, // Atlético de Madrid
+	13258: true, // Athletic Club
+	676:   true, // Sevilla
+	3477:  true, // Villarreal
+
+	// Serie A
+	2930: true, // Inter
+	113:  true, // AC Milan
+	625:  true, // Juventus
+	597:  true, // Napoli
+	37:   true, // Roma
+	43:   true, // Lazio
+	708:  true, // Atalanta
+
+	// Bundesliga
+	503:  true, // FC Bayern München
+	68:   true, // Borussia Dortmund
+	3321: true, // Bayer 04 Leverkusen
+	277:  true, // RB Leipzig
+	366:  true, // Eintracht Frankfurt
+	3319: true, // VfB Stuttgart
+
+	// Ligue 1
+	591:  true, // Paris Saint Germain
+	44:   true, // Olympique Marseille
+	79:   true, // Olympique Lyonnais
+	6789: true, // Monaco
+	690:  true, // LOSC Lille
+}
+
+func isMarqueeClash(homeID, awayID int64) bool {
+	return marqueeClubIDs[homeID] && marqueeClubIDs[awayID]
+}
 
 // MatchCandidate — матч, который участвует в выборе матча тура.
 type MatchCandidate struct {
@@ -216,6 +269,10 @@ func RankMatchesOfRound(
 				maxImportanceBonus
 
 		final := base + importanceBonus
+		if isMarqueeClash(match.TeamHomeID, match.TeamAwayID) {
+			final += marqueeMatchBonus
+			reasons = append(reasons, "Битва грандов")
+		}
 
 		results = append(results, MatchOfRoundResult{
 			FixtureID: match.FixtureID,

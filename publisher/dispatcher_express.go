@@ -18,8 +18,16 @@ import (
 	"go.uber.org/zap"
 )
 
-// dispatchExpress формирует и публикует умный экспресс тура на основе xG-моделей и котировок.
+// dispatchExpress сохраняет обратную совместимость и вызывает Смарт-Экспресс (микс рынков).
 func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Logger) error {
+	return dispatchExpressWithMode(ctx, taskData, log, "smart")
+}
+
+// dispatchExpressWithMode формирует и публикует один из трёх календарных купонов:
+//   - "express1x2": 8-факторный Экспресс 1X2 (3–5 матчей)
+//   - "double1x2":  Двойник дня 1X2 (2 самых надёжных матча дня)
+//   - "smart":      Смарт-Экспресс (микс рынков на реальной статистике)
+func dispatchExpressWithMode(ctx context.Context, taskData config.TaskData, log *zap.Logger, mode string) error {
 	pool := db.DBx.PGxPool
 	if pool == nil {
 		return fmt.Errorf("database pool is not initialized")
@@ -27,6 +35,15 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 
 	leagueID := taskData.GetLeagueId()
 	isMultiLeague := (leagueID == 0)
+	nowUTC := time.Now().UTC()
+
+	pubType := PubTypeExpress
+	switch mode {
+	case "express1x2":
+		pubType = PubTypeExpress1X2
+	case "double1x2":
+		pubType = PubTypeDouble1X2
+	}
 
 	var candidates []analytics.ExpressCandidateMatch
 	var info analytics.LeagueSeasonInfo
@@ -37,18 +54,38 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 		info = analytics.LeagueSeasonInfo{
 			LeagueID:   0,
 			LeagueName: "Топ-чемпионаты Европы",
-			SeasonName: "2024/2025",
+			SeasonName: "",
 		}
 		roundID = taskData.GetRoundId()
-		if roundID == 0 {
-			year, week := time.Now().UTC().ISOWeek()
-			roundID = year*100 + week
-		}
-		roundName = "Уикенд"
-		var fetchErr error
-		candidates, fetchErr = analytics.FetchAllLeaguesCandidateMatches(ctx, pool)
-		if fetchErr != nil {
-			return fmt.Errorf("FetchAllLeaguesCandidateMatches: %w", fetchErr)
+		if mode == "double1x2" {
+			if roundID == 0 {
+				_, _ = fmt.Sscanf(nowUTC.Format("20060102"), "%d", &roundID)
+			}
+			roundName = nowUTC.Format("02.01.2006")
+			var fetchErr error
+			candidates, fetchErr = analytics.FetchUpcomingWindowCandidateMatches(ctx, pool, nil, nowUTC.Add(30*time.Minute), nowUTC.Add(24*time.Hour))
+			if fetchErr != nil {
+				return fmt.Errorf("FetchUpcomingWindowCandidateMatches (double1x2): %w", fetchErr)
+			}
+		} else {
+			if roundID == 0 {
+				year, week := nowUTC.ISOWeek()
+				slot := 2
+				if nowUTC.Weekday() >= time.Monday && nowUTC.Weekday() <= time.Thursday {
+					slot = 1
+				}
+				roundID = year*1000 + week*10 + slot
+			}
+			roundName = "Игровой кластер"
+			var fetchErr error
+			candidates, fetchErr = analytics.FetchUpcomingWindowCandidateMatches(ctx, pool, nil, nowUTC.Add(30*time.Minute), nowUTC.Add(72*time.Hour))
+			if fetchErr != nil || len(candidates) < 3 {
+				// Fallback на ближайшие туры всех активных лиг
+				candidates, fetchErr = analytics.FetchAllLeaguesCandidateMatches(ctx, pool)
+				if fetchErr != nil {
+					return fmt.Errorf("FetchAllLeaguesCandidateMatches: %w", fetchErr)
+				}
+			}
 		}
 	} else {
 		var lErr error
@@ -59,7 +96,7 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 
 		roundID = taskData.GetRoundId()
 		if roundID == 0 {
-			uRoundID, uRoundName, uErr := analytics.GetUpcomingRound(ctx, pool, leagueID, time.Now().UTC())
+			uRoundID, uRoundName, uErr := analytics.GetUpcomingRound(ctx, pool, leagueID, nowUTC)
 			if uErr == nil && uRoundID > 0 {
 				roundID = uRoundID
 				roundName = uRoundName
@@ -74,14 +111,13 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 
 		var cErr error
 		candidates, cErr = analytics.FetchRoundCandidateMatches(ctx, pool, leagueID, roundID)
-		if cErr != nil || len(candidates) < 3 {
-			// Fallback: пробуем соседний тур
+		if cErr != nil || len(candidates) < 2 {
 			fallbackRoundID := info.NextRoundID
 			if fallbackRoundID == roundID || fallbackRoundID == 0 {
 				fallbackRoundID = info.CurrRoundID
 			}
 			if fallbackRoundID > 0 && fallbackRoundID != roundID {
-				if fbMatches, fbErr := analytics.FetchRoundCandidateMatches(ctx, pool, leagueID, fallbackRoundID); fbErr == nil && len(fbMatches) >= 3 {
+				if fbMatches, fbErr := analytics.FetchRoundCandidateMatches(ctx, pool, leagueID, fallbackRoundID); fbErr == nil && len(fbMatches) >= 2 {
 					candidates = fbMatches
 					roundID = fallbackRoundID
 				}
@@ -89,20 +125,43 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 		}
 	}
 
-	log.Info("building smart express",
+	minRequired := 3
+	if mode == "double1x2" {
+		minRequired = 2
+	}
+
+	log.Info("building coupon",
+		zap.String("mode", mode),
 		zap.Bool("isMultiLeague", isMultiLeague),
 		zap.Int("leagueId", leagueID),
 		zap.Int("roundId", roundID),
 		zap.Int("candidatesCount", len(candidates)),
 	)
 
-	if len(candidates) < 3 {
-		return fmt.Errorf("insufficient candidate matches with odds for league %d, round %d (found %d, need >= 3)", leagueID, roundID, len(candidates))
+	if len(candidates) < minRequired {
+		return fmt.Errorf("insufficient candidate matches with odds for mode=%s league=%d round=%d (found %d, need >= %d)", mode, leagueID, roundID, len(candidates), minRequired)
 	}
 
-	plan, err := analytics.BuildSmartExpress(candidates)
+	contexts, err := analytics.EnrichCandidatesWith1X2Context(ctx, pool, candidates, nowUTC)
 	if err != nil {
-		return fmt.Errorf("build smart express: %w", err)
+		return fmt.Errorf("EnrichCandidatesWith1X2Context: %w", err)
+	}
+
+	cfg1x2 := analytics.DefaultExpress1X2Config()
+	var plan *analytics.SmartExpressPlan
+
+	switch mode {
+	case "express1x2":
+		scored := analytics.Evaluate1X2Candidates(contexts, cfg1x2)
+		plan, err = analytics.BuildExpress1X2(scored, cfg1x2)
+	case "double1x2":
+		scored := analytics.Evaluate1X2Candidates(contexts, cfg1x2)
+		plan, err = analytics.BuildDailyDouble1X2(scored, cfg1x2, nil)
+	default:
+		plan, err = analytics.BuildSmartExpressFromContexts(contexts)
+	}
+	if err != nil {
+		return fmt.Errorf("build coupon (%s): %w", mode, err)
 	}
 
 	// Настройки партнёра / букмекера
@@ -196,13 +255,14 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 
 	// Проверка идемпотентности
 	if storage != nil && !taskData.GetForce() {
-		already, err := storage.IsAlreadyPublished(ctx, channelID, PubTypeExpress, leagueID, roundID)
+		already, err := storage.IsAlreadyPublished(ctx, channelID, pubType, leagueID, roundID)
 		if err == nil && already {
-			log.Info("express already published, skipping duplicate",
+			log.Info("coupon already published, skipping duplicate",
+				zap.String("type", string(pubType)),
 				zap.Int("league_id", leagueID),
 				zap.Int("round_id", roundID),
 			)
-			fmt.Printf("ℹ️ Экспресс тура (лига %d, тур %d) уже был опубликован. Для повторной отправки укажите -force\n", leagueID, roundID)
+			fmt.Printf("ℹ️ Купон (%s, лига %d, ключ %d) уже был опубликован. Для повторной отправки укажите -force\n", pubType, leagueID, roundID)
 			return nil
 		}
 	}
@@ -284,16 +344,17 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 		})
 	}
 
+	couponTitle := fmt.Sprintf("%s — %s (кэф %.2f)", info.LeagueName, plan.Title, plan.TotalOdds)
 	pubID := int64(0)
 	if storage != nil {
 		pub := &Publication{
 			ChannelID:       channelID,
 			MessageID:       &msgID,
-			PublicationType: PubTypeExpress,
+			PublicationType: pubType,
 			LeagueID:        &leagueID,
 			SeasonID:        &info.SeasonID,
 			RoundID:         &roundID,
-			Title:           fmt.Sprintf("%s — Экспресс тура (кэф %.2f)", info.LeagueName, plan.TotalOdds),
+			Title:           couponTitle,
 			TextContent:     postText,
 			MediaType:       MediaTypeText,
 			Status:          StatusPublished,
@@ -305,7 +366,7 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 
 	pred := &prediction.Prediction{
 		BetType:          prediction.BetTypeAccumulator,
-		Title:            fmt.Sprintf("%s — Экспресс тура (кэф %.2f)", info.LeagueName, plan.TotalOdds),
+		Title:            couponTitle,
 		AnalysisText:     postText,
 		TotalOdds:        plan.TotalOdds,
 		Confidence:       plan.Confidence,
@@ -333,10 +394,14 @@ func dispatchExpress(ctx context.Context, taskData config.TaskData, log *zap.Log
 func buildExpressRichTableUserVariant(cfg copywriter.ExpressPostConfig, plan *analytics.SmartExpressPlan) RichMessagePayload {
 	var blocks []RichBlock
 
+	headingTitle := plan.Title
+	if headingTitle == "" {
+		headingTitle = "🎯 ЭКСПРЕСС ТУРА"
+	}
 	blocks = append(blocks, RichBlock{
 		Type: "heading",
 		Size: 3,
-		Text: fmt.Sprintf("🎯 ЭКСПРЕСС ТУРА: КОЭФФИЦИЕНТ %.2f", plan.TotalOdds),
+		Text: fmt.Sprintf("%s · КЭФ %.2f", headingTitle, plan.TotalOdds),
 	})
 
 	leagueRound := fmt.Sprintf("🏆 %s · %s", strings.ToUpper(cfg.LeagueName), strings.ToUpper(cfg.RoundName))
@@ -364,9 +429,15 @@ func buildExpressRichTableUserVariant(cfg copywriter.ExpressPostConfig, plan *an
 			{Text: fmt.Sprintf("%.2f", sel.Odds), Align: "center"},
 		})
 
-		// Строка 3: Команда: | xG-фактура и обоснование
+		// Строка 3: Фактура и обоснование (показываем команду-фаворита или «Фактура:»)
+		reasonLabel := sel.Match.HomeDisplayName() + ":"
+		if sel.Selection == "2" || sel.Selection == "X2" {
+			reasonLabel = sel.Match.AwayDisplayName() + ":"
+		} else if sel.MarketKey == prediction.MarketKeyOverUnder || sel.MarketKey == prediction.MarketKeyBTTS {
+			reasonLabel = "Фактура:"
+		}
 		matchCells = append(matchCells, []RichBlockTableCell{
-			{Text: sel.Match.HomeDisplayName() + ":", Colspan: 1, Align: "left", IsHeader: true},
+			{Text: reasonLabel, Colspan: 1, Align: "left", IsHeader: true},
 			{Text: sel.Reason, Colspan: 2, Align: "left"},
 		})
 
