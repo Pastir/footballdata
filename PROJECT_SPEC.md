@@ -814,6 +814,7 @@ go run main.go -conf config.yaml -task upsertExpectedFixtures -startDate YYYY-MM
 - [x] **«Битва грандов» в `analytics/match_of_round.go`**: добавлен бонус `+12.0` при встрече двух исторических грандов Топ-5 лиг.
 - [x] **Ежедневный расчёт итогов**: `SettleBets -publish true` переведён на ежедневный запуск (`07:30 UTC`).
 - [x] **Травмы и дисквалификации (`db/migrations/010_create_provider_sidelined.sql`, `api/handlers/sidelined.go`)**: добавлены таблицы `provider_sidelined` и `provider_fixtures_sidelined`, хендлеры и 3 эндпоинта в `provider_endpoints` (`upsertFixturesSidelinedBetweenDate`, `upsertTeamSidelinedHistory`, `upsertTeamSidelined`).
+- [x] **Мультирыночные коэффициенты (`db/migrations/011_enable_multimarket_odds.sql`)**: расширен фильтр `upsertOdds` в `provider_endpoints` с `markets:1` до `markets:1,2,14,80,4` (`1X2`, `Double Chance`, `BTTS`, `Goals Over/Under`, `Match Goals`).
 
 
 
