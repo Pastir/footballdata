@@ -51,8 +51,11 @@ func init() {
 		"upsertVenues":                  UpsertVenues,
 		"upsertFixturesId":              UpsertFixturesId,
 		"upsertStatisticsStage":         UpsertStageStatistics,
-		"upsertExpectedFixtures":        upsertExpectedFixtures,
-		"upsertRivals":                  upsertRivals,
+		"upsertExpectedFixtures":             upsertExpectedFixtures,
+		"upsertRivals":                       upsertRivals,
+		"upsertTeamSidelinedHistory":         UpsertTeamSidelinedHistory,
+		"upsertTeamSidelined":                UpsertTeamSidelined,
+		"upsertFixturesSidelinedBetweenDate": UpsertFixturesSidelinedBetweenDate,
 	}
 }
 

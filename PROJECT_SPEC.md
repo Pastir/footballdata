@@ -813,6 +813,8 @@ go run main.go -conf config.yaml -task upsertExpectedFixtures -startDate YYYY-MM
   - `express` (`PubTypeExpress`): переработанный Смарт-Экспресс (микс рынков `1X2`, `1X/X2`, `ТБ 2.5`, `ОЗ`) на реальной статистике и Пуассоне с отбором строго по `Score` (удалены захардкоженные кэфы `1.68/1.72` и подгон под `4.20`).
 - [x] **«Битва грандов» в `analytics/match_of_round.go`**: добавлен бонус `+12.0` при встрече двух исторических грандов Топ-5 лиг.
 - [x] **Ежедневный расчёт итогов**: `SettleBets -publish true` переведён на ежедневный запуск (`07:30 UTC`).
+- [x] **Травмы и дисквалификации (`db/migrations/010_create_provider_sidelined.sql`, `api/handlers/sidelined.go`)**: добавлены таблицы `provider_sidelined` и `provider_fixtures_sidelined`, хендлеры и 3 эндпоинта в `provider_endpoints` (`upsertFixturesSidelinedBetweenDate`, `upsertTeamSidelinedHistory`, `upsertTeamSidelined`).
+
 
 
 
