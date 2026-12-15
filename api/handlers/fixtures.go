@@ -577,8 +577,19 @@ func UpsertFixtureEvents(taskName string, d *fastjson.Value) {
                                                       ,updated_at        = NOW()`
 
 	var qi string
+	var fixturesWithEvents []int
+	var activeEventIDs []int64
 	for _, fx := range d.GetArray() {
-		for _, v := range fx.GetArray("events") {
+		events := fx.GetArray("events")
+		if len(events) > 0 {
+			if fID := fx.GetInt("id"); fID > 0 {
+				fixturesWithEvents = append(fixturesWithEvents, fID)
+			}
+		}
+		for _, v := range events {
+			if evID := v.GetInt64("id"); evID > 0 {
+				activeEventIDs = append(activeEventIDs, evID)
+			}
 			qi += fmt.Sprintf("(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s),", db.CastInterfaceString(v.GetInt("id")),
 				db.CastInterfaceString(v.GetInt("fixture_id")),
 				db.CastInterfaceString(v.GetInt("period_id")),
@@ -605,6 +616,14 @@ func UpsertFixtureEvents(taskName string, d *fastjson.Value) {
 		_, err := db.DBx.PGxPool.Exec(context.Background(), query)
 		if err != nil {
 			db.PGxConnError(taskName, "UpsertFixtureEvents", err.(*pgconn.PgError))
+		} else if len(fixturesWithEvents) > 0 && len(activeEventIDs) > 0 {
+			// Удаляем устаревшие live-события, если Sportmonks перегенерировал event ID после финализации протокола
+			_, _ = db.DBx.PGxPool.Exec(
+				context.Background(),
+				`DELETE FROM provider_events WHERE fixture_id = ANY($1) AND NOT (id = ANY($2))`,
+				fixturesWithEvents,
+				activeEventIDs,
+			)
 		}
 	}
 }

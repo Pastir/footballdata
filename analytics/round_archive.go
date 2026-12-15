@@ -436,11 +436,31 @@ LEFT JOIN LATERAL (
         ),
         '[]'::jsonb
     ) AS events
-    FROM provider_events pe
+    FROM (
+        SELECT DISTINCT ON (
+            pe_raw.fixture_id,
+            pe_raw.type_id,
+            COALESCE(pe_raw.participant_id, 0),
+            COALESCE(pe_raw.player_id, 0),
+            COALESCE(pe_raw.minute, 0),
+            COALESCE(pe_raw.extra_minute, 0),
+            COALESCE(pe_raw.result, '')
+        ) pe_raw.*
+        FROM provider_events pe_raw
+        WHERE pe_raw.fixture_id = pf.id
+        ORDER BY
+            pe_raw.fixture_id,
+            pe_raw.type_id,
+            COALESCE(pe_raw.participant_id, 0),
+            COALESCE(pe_raw.player_id, 0),
+            COALESCE(pe_raw.minute, 0),
+            COALESCE(pe_raw.extra_minute, 0),
+            COALESCE(pe_raw.result, ''),
+            pe_raw.id DESC
+    ) pe
     LEFT JOIN provider_types pt ON (pe.type_id = pt.id)
     LEFT JOIN provider_players pp ON (pe.player_id = pp.id)
     LEFT JOIN provider_players prp ON (pe.related_player_id = prp.id)
-    WHERE pe.fixture_id = pf.id
 ) AS events ON TRUE
 
 LEFT JOIN LATERAL (
